@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\Facade;
  * @method static void setVolume(float $volume)
  * @method static void setRate(float $rate)
  * @method static array getStatus()
- * @method static bool present(string $source)
+ * @method static bool present(string $source, array $options = [])
  *
  * @see \NativePHP\MediaPlayer\MediaPlayer
  */

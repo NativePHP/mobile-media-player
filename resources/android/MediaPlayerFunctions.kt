@@ -228,8 +228,10 @@ object MediaPlayerFunctions {
                     // Don't fight the shared player for audio focus.
                     MediaPlayerManager.stop()
 
+                    val position = (parameters["position"] as? Number)?.toDouble() ?: 0.0
                     val intent = Intent(activity, FullscreenPlayerActivity::class.java).apply {
                         putExtra(FullscreenPlayerActivity.EXTRA_SOURCE, source)
+                        putExtra(FullscreenPlayerActivity.EXTRA_POSITION, position)
                     }
                     activity.startActivity(intent)
                 } catch (e: Exception) {

@@ -58,7 +58,13 @@ running outside the native runtime).
 
 ```php
 MediaPlayer::present(storage_path('app/videos/intro.mp4'));
+
+// Pick up where the viewer left off
+MediaPlayer::present($url, ['position' => 312.5]);
 ```
+
+When the viewer closes the player, `PresentedPlayerClosed` fires with the
+position they stopped at, so you can save progress and resume next time.
 
 ### Inline video in native views
 
@@ -245,3 +251,22 @@ The helpers are available on `Native::fakeBridge()` and chain directly off `Nati
 - Remote URLs require network access; local paths must be readable by the app
   (e.g. `storage_path()` or bundled assets).
 - No runtime permissions are required.
+
+### `PresentedPlayerClosed`
+
+Fired when the full-screen player opened by `present()` is closed, whether the
+viewer dismissed it or the video finished.
+
+**Payload:** `string $source`, `float $position`, `float $duration` (seconds; `0`
+when unknown), `bool $finished`
+
+```php
+use Native\Mobile\Attributes\OnNative;
+use NativePHP\MediaPlayer\Events\PresentedPlayerClosed;
+
+#[OnNative(PresentedPlayerClosed::class)]
+public function saveProgress(string $source, float $position, float $duration, bool $finished)
+{
+    $this->resumeAt = $finished ? 0 : $position;
+}
+```
