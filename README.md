@@ -7,7 +7,7 @@ Audio/video playback for NativePHP Mobile: a shared background player driven fro
 The plugin provides three ways to play media:
 
 - **Shared player** — `MediaPlayer::play()` plays audio or video sources app-wide (AVPlayer on iOS, MediaPlayer on Android) with pause/resume/seek/volume control from PHP.
-- **Full-screen presentation** — `MediaPlayer::present()` opens the system player UI (AVPlayerViewController on iOS, a dedicated full-screen activity on Android); the user dismisses it natively.
+- **Full-screen presentation** — `MediaPlayer::present()` opens the system player UI (AVPlayerViewController on iOS, a dedicated full-screen activity on Android); the user dismisses it natively. It can start part-way through, and reports where the viewer stopped when it closes, so you can resume next time.
 - **Inline `<video-player>` element** — a video surface for native UI views, rendered as SwiftUI `VideoPlayer` (AVKit) on iOS and a `VideoView` inside Compose on Android.
 - **Inline `<animated-image>` element** — animated GIF / APNG / WebP, rendered through ImageIO on iOS and Coil's animated decoder on Android. Costs no playback session, so a list can hold many at once.
 
@@ -59,12 +59,42 @@ running outside the native runtime).
 ```php
 MediaPlayer::present(storage_path('app/videos/intro.mp4'));
 
-// Pick up where the viewer left off
+// Start part-way through, e.g. where the viewer left off last time
 MediaPlayer::present($url, ['position' => 312.5]);
 ```
 
-When the viewer closes the player, `PresentedPlayerClosed` fires with the
-position they stopped at, so you can save progress and resume next time.
+**Options**
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `position` | `float` | `0` | Seconds into the video to start at. Negative values start at the beginning. |
+
+When the player closes, `PresentedPlayerClosed` fires with where the viewer
+stopped, how long the video is, and whether it played to the end. Together
+with `position`, that's all you need to resume:
+
+```php
+use Illuminate\Support\Facades\Cache;
+use Native\Mobile\Attributes\OnNative;
+use NativePHP\MediaPlayer\Events\PresentedPlayerClosed;
+use NativePHP\MediaPlayer\Facades\MediaPlayer;
+
+public function watch(): void
+{
+    MediaPlayer::present($this->video->url, [
+        'position' => Cache::get("resume.{$this->video->id}", 0),
+    ]);
+}
+
+#[OnNative(PresentedPlayerClosed::class)]
+public function closed(string $source, float $position, float $duration, bool $finished): void
+{
+    Cache::forever("resume.{$this->video->id}", $finished ? 0 : $position);
+}
+```
+
+The event fires once per `present()`: on iOS when the player is dismissed, and
+on Android when the player is closed or the app goes to the background.
 
 ### Inline video in native views
 
@@ -189,6 +219,26 @@ public function handlePlaybackError(string $source, string $message)
 }
 ```
 
+### `PresentedPlayerClosed`
+
+Fired when the full-screen player opened by `present()` closes, whether the
+viewer dismissed it or the video finished. See [Full-screen system player](#full-screen-system-player)
+for resuming with it.
+
+**Payload:** `string $source`, `float $position`, `float $duration` (seconds; `0`
+when unknown), `bool $finished`
+
+```php
+use Native\Mobile\Attributes\OnNative;
+use NativePHP\MediaPlayer\Events\PresentedPlayerClosed;
+
+#[OnNative(PresentedPlayerClosed::class)]
+public function saveProgress(string $source, float $position, float $duration, bool $finished)
+{
+    $this->resumeAt = $finished ? 0 : $position;
+}
+```
+
 ## Status values
 
 `MediaPlayer::getStatus()['state']` is one of: `idle`, `playing`, `paused`.
@@ -251,22 +301,3 @@ The helpers are available on `Native::fakeBridge()` and chain directly off `Nati
 - Remote URLs require network access; local paths must be readable by the app
   (e.g. `storage_path()` or bundled assets).
 - No runtime permissions are required.
-
-### `PresentedPlayerClosed`
-
-Fired when the full-screen player opened by `present()` is closed, whether the
-viewer dismissed it or the video finished.
-
-**Payload:** `string $source`, `float $position`, `float $duration` (seconds; `0`
-when unknown), `bool $finished`
-
-```php
-use Native\Mobile\Attributes\OnNative;
-use NativePHP\MediaPlayer\Events\PresentedPlayerClosed;
-
-#[OnNative(PresentedPlayerClosed::class)]
-public function saveProgress(string $source, float $position, float $duration, bool $finished)
-{
-    $this->resumeAt = $finished ? 0 : $position;
-}
-```
