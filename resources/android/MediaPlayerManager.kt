@@ -410,6 +410,14 @@ object MediaPlayerManager {
     }
 
     /**
+     * Remember the host activity so events from the full-screen player have
+     * somewhere to go even when nothing else has played yet.
+     */
+    fun attach(activity: FragmentActivity) {
+        activityRef = WeakReference(activity)
+    }
+
+    /**
      * The full-screen player from MediaPlayer.Present closed. Position and
      * duration are in seconds.
      */
