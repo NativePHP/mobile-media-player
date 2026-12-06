@@ -41,6 +41,7 @@ object MediaPlayerManager {
     private const val TAG = "MediaPlayerManager"
 
     private const val PLAYBACK_ENDED_EVENT = "NativePHP\\MediaPlayer\\Events\\PlaybackEnded"
+    private const val PRESENTED_PLAYER_CLOSED_EVENT = "NativePHP\\MediaPlayer\\Events\\PresentedPlayerClosed"
     private const val PLAYBACK_ERROR_EVENT = "NativePHP\\MediaPlayer\\Events\\PlaybackError"
 
     private var headlessPlayer: MediaPlayer? = null
@@ -406,6 +407,30 @@ object MediaPlayerManager {
 
         Log.d(TAG, "📤 Dispatching PlaybackError with source=$errorSource, message=$message")
         dispatchEvent(PLAYBACK_ERROR_EVENT, payload)
+    }
+
+    /**
+     * Remember the host activity so events from the full-screen player have
+     * somewhere to go even when nothing else has played yet.
+     */
+    fun attach(activity: FragmentActivity) {
+        activityRef = WeakReference(activity)
+    }
+
+    /**
+     * The full-screen player from MediaPlayer.Present closed. Position and
+     * duration are in seconds.
+     */
+    fun onPresentedPlayerClosed(closedSource: String, position: Double, duration: Double, finished: Boolean) {
+        val payload = JSONObject().apply {
+            put("source", closedSource)
+            put("position", position)
+            put("duration", duration)
+            put("finished", finished)
+        }
+
+        Log.d(TAG, "📤 Dispatching PresentedPlayerClosed at ${position}s of ${duration}s")
+        dispatchEvent(PRESENTED_PLAYER_CLOSED_EVENT, payload)
     }
 
     private fun dispatchEvent(event: String, payload: JSONObject) {

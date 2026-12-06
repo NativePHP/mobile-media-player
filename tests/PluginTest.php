@@ -208,4 +208,10 @@ describe('MediaPlayer', function () {
         expect($player->play('https://example.com/video.mp4'))->toBeFalse();
         expect($player->present('https://example.com/video.mp4'))->toBeFalse();
     });
+
+    it('accepts a start position when presenting', function () {
+        require_once $this->pluginPath.'/src/MediaPlayer.php';
+
+        expect((new MediaPlayer)->present('https://example.com/video.mp4', ['position' => 42.5]))->toBeFalse();
+    });
 });

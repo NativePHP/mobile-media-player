@@ -137,12 +137,18 @@ class MediaPlayer
     /**
      * Present a full-screen system player (AVPlayerViewController on iOS,
      * a full-screen playback activity on Android). The user dismisses it natively.
+     *
+     * Pass `position` (seconds) to start part-way through. When the player
+     * closes, PresentedPlayerClosed fires with where the viewer stopped.
+     *
+     * @param  array{position?: float|int}  $options
      */
-    public function present(string $source): bool
+    public function present(string $source, array $options = []): bool
     {
         if (function_exists('nativephp_call')) {
             $result = nativephp_call('MediaPlayer.Present', json_encode([
                 'source' => $source,
+                'position' => max(0.0, (float) ($options['position'] ?? 0.0)),
             ]));
 
             if ($result) {

@@ -223,12 +223,18 @@ enum MediaPlayerFunctions {
                     topVC = presented
                 }
 
-                let playerVC = AVPlayerViewController()
-                playerVC.player = AVPlayer(url: url)
+                let player = AVPlayer(url: url)
+                let playerVC = PresentedPlayerViewController(source: source)
+                playerVC.player = player
                 playerVC.modalPresentationStyle = .fullScreen
 
+                let position = (parameters["position"] as? Double) ?? (parameters["position"] as? NSNumber)?.doubleValue ?? 0
+                if position > 0 {
+                    player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+
                 topVC.present(playerVC, animated: true) {
-                    playerVC.player?.play()
+                    player.play()
                     success = true
                     semaphore.signal()
                 }
@@ -237,6 +243,62 @@ enum MediaPlayerFunctions {
             _ = semaphore.wait(timeout: .now() + 2)
 
             return ["success": success]
+        }
+    }
+}
+
+/// The full-screen player behind MediaPlayer.Present. When it is dismissed it
+/// reports where the viewer stopped as "...\PresentedPlayerClosed", so the app
+/// can save progress and resume there next time.
+final class PresentedPlayerViewController: AVPlayerViewController {
+    private let source: String
+    private var finished = false
+    private var reported = false
+    private var endObserver: NSObjectProtocol?
+
+    init(source: String) {
+        self.source = source
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: player?.currentItem,
+            queue: .main
+        ) { [weak self] _ in
+            self?.finished = true
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+
+        guard isBeingDismissed || presentingViewController == nil, !reported else { return }
+        reported = true
+
+        let position = player?.currentTime().seconds ?? 0
+        let duration = player?.currentItem?.duration.seconds ?? 0
+        player?.pause()
+
+        let payload: [String: Any] = [
+            "source": source,
+            "position": position.isFinite ? position : 0,
+            "duration": duration.isFinite ? duration : 0,
+            "finished": finished,
+        ]
+
+        LaravelBridge.shared.send?("NativePHP\\MediaPlayer\\Events\\PresentedPlayerClosed", payload)
+    }
+
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
         }
     }
 }

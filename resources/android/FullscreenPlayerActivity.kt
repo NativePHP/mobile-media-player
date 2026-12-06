@@ -19,6 +19,11 @@ import androidx.appcompat.app.AppCompatActivity
 class FullscreenPlayerActivity : AppCompatActivity() {
 
     private lateinit var videoView: VideoView
+    private var source: String = ""
+    private var finished = false
+    private var reported = false
+    private var lastPosition = 0
+    private var lastDuration = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,6 +33,8 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             finish()
             return
         }
+        this.source = source
+        val startMs = (intent.getDoubleExtra(EXTRA_POSITION, 0.0) * 1000).toInt()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
@@ -52,6 +59,7 @@ class FullscreenPlayerActivity : AppCompatActivity() {
         videoView.setMediaController(controller)
 
         videoView.setOnCompletionListener {
+            finished = true
             finish()
         }
         videoView.setOnErrorListener { _, what, extra ->
@@ -60,20 +68,53 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             true
         }
         videoView.setOnPreparedListener {
+            if (startMs > 0) {
+                videoView.seekTo(startMs)
+            }
             videoView.start()
         }
 
         videoView.setVideoURI(MediaPlayerManager.resolveUri(source))
     }
 
+    /**
+     * Read the position while the VideoView still has it, then report once
+     * the player is really closing (not just rotating or backgrounded).
+     */
+    override fun onPause() {
+        if (::videoView.isInitialized) {
+            lastPosition = if (finished) videoView.duration else videoView.currentPosition
+            lastDuration = videoView.duration
+        }
+        super.onPause()
+        if (isFinishing) {
+            reportClosed()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        reportClosed()
         if (::videoView.isInitialized) {
             videoView.stopPlayback()
         }
     }
 
+    private fun reportClosed() {
+        if (reported || source.isEmpty()) {
+            return
+        }
+        reported = true
+        MediaPlayerManager.onPresentedPlayerClosed(
+            source,
+            maxOf(0, lastPosition) / 1000.0,
+            maxOf(0, lastDuration) / 1000.0,
+            finished,
+        )
+    }
+
     companion object {
         const val EXTRA_SOURCE = "source"
+        const val EXTRA_POSITION = "position"
     }
 }
