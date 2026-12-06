@@ -7,7 +7,7 @@ Audio/video playback for NativePHP Mobile: a shared background player driven fro
 The plugin provides three ways to play media:
 
 - **Shared player** — `MediaPlayer::play()` plays audio or video sources app-wide (AVPlayer on iOS, MediaPlayer on Android) with pause/resume/seek/volume control from PHP.
-- **Full-screen presentation** — `MediaPlayer::present()` opens the system player UI (AVPlayerViewController on iOS, a dedicated full-screen activity on Android); the user dismisses it natively. It can start part-way through, and reports where the viewer stopped when it closes, so you can resume next time.
+- **Full-screen presentation** — `MediaPlayer::present()` opens the system player UI (AVPlayerViewController on iOS, a full-screen Media3 player on Android); the video keeps its shape in either orientation, and the user closes it with the player's close button or Back. It can start part-way through, and reports where the viewer stopped when it closes, so you can resume next time.
 - **Inline `<video-player>` element** — a video surface for native UI views, rendered as SwiftUI `VideoPlayer` (AVKit) on iOS and a `VideoView` inside Compose on Android.
 - **Inline `<animated-image>` element** — animated GIF / APNG / WebP, rendered through ImageIO on iOS and Coil's animated decoder on Android. Costs no playback session, so a list can hold many at once.
 

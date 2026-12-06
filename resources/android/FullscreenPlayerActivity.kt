@@ -1,29 +1,46 @@
 package com.nativephp.plugins.media_player
 
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.MediaController
-import android.widget.VideoView
+import android.widget.ImageButton
+import android.widget.ImageView
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 
 /**
  * Full-screen playback Activity used by `MediaPlayer.Present`. Hosts a
- * VideoView with system transport controls (MediaController); finishes when
- * playback completes, errors, or the user navigates back — mirroring the
- * dedicated-Activity pattern the doom-game plugin uses (declared in the
- * plugin manifest under `android.activities`).
+ * Media3 PlayerView: the video keeps its shape in either orientation
+ * (letterboxed, never stretched), the system bars are hidden while it
+ * plays, and a close button sits with the transport controls, showing and
+ * hiding with them. Finishes when playback completes, errors, or the user
+ * closes it or navigates back (declared in the plugin manifest under
+ * `android.activities`).
  */
+@OptIn(UnstableApi::class)
 class FullscreenPlayerActivity : AppCompatActivity() {
 
-    private lateinit var videoView: VideoView
+    private var player: ExoPlayer? = null
     private var source: String = ""
     private var finished = false
     private var reported = false
-    private var lastPosition = 0
-    private var lastDuration = 0
+    private var lastPosition = 0L
+    private var lastDuration = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,57 +51,82 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             return
         }
         this.source = source
-        val startMs = (intent.getDoubleExtra(EXTRA_POSITION, 0.0) * 1000).toInt()
+        val startMs = (intent.getDoubleExtra(EXTRA_POSITION, 0.0) * 1000).toLong()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        hideSystemBars()
 
-        videoView = VideoView(this)
+        val player = ExoPlayer.Builder(this).build().also { this.player = it }
+
+        val playerView = PlayerView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setShowNextButton(false)
+            setShowPreviousButton(false)
+            this.player = player
+        }
+
+        val closeButton = closeButton()
+
+        // The close button belongs to the controls: it appears and fades
+        // with them, so it never sits over a playing video on its own.
+        playerView.setControllerVisibilityListener(
+            PlayerView.ControllerVisibilityListener { visibility ->
+                closeButton.visibility = visibility
+            }
+        )
 
         val container = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            addView(
-                videoView,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            )
+            addView(playerView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(closeButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START))
+        }
+
+        // Keep the close button clear of the camera cutout and the edge
+        // gesture areas in either orientation.
+        ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemGestures())
+            (closeButton.layoutParams as FrameLayout.LayoutParams).setMargins(safe.left + dp(16), safe.top + dp(16), 0, 0)
+            closeButton.requestLayout()
+            insets
         }
 
         setContentView(container)
 
-        val controller = MediaController(this)
-        controller.setAnchorView(videoView)
-        videoView.setMediaController(controller)
-
-        videoView.setOnCompletionListener {
-            finished = true
-            finish()
-        }
-        videoView.setOnErrorListener { _, what, extra ->
-            MediaPlayerManager.onElementError(source, "MediaPlayer error what=$what extra=$extra")
-            finish()
-            true
-        }
-        videoView.setOnPreparedListener {
-            if (startMs > 0) {
-                videoView.seekTo(startMs)
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    finished = true
+                    finish()
+                }
             }
-            videoView.start()
-        }
 
-        videoView.setVideoURI(MediaPlayerManager.resolveUri(source))
+            override fun onPlayerError(error: PlaybackException) {
+                MediaPlayerManager.onElementError(source, error.message ?: "Playback failed")
+                finish()
+            }
+        })
+
+        player.setMediaItem(MediaItem.fromUri(MediaPlayerManager.resolveUri(source)), startMs.coerceAtLeast(0L))
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemBars()
+        }
     }
 
     /**
-     * Read the position while the VideoView still has it, then report once
+     * Read the position while the player still has it, then report once
      * the player is really closing (not just rotating or backgrounded).
      */
     override fun onPause() {
-        if (::videoView.isInitialized) {
-            lastPosition = if (finished) videoView.duration else videoView.currentPosition
-            lastDuration = videoView.duration
+        player?.let {
+            lastDuration = it.duration.coerceAtLeast(0L)
+            lastPosition = if (finished) lastDuration else it.currentPosition
         }
         super.onPause()
         if (isFinishing) {
@@ -95,10 +137,34 @@ class FullscreenPlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         reportClosed()
-        if (::videoView.isInitialized) {
-            videoView.stopPlayback()
+        player?.release()
+        player = null
+    }
+
+    private fun closeButton(): ImageButton = ImageButton(this).apply {
+        setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+        setColorFilter(Color.WHITE)
+        contentDescription = "Close video"
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.argb(140, 0, 0, 0))
+        }
+        val padding = dp(8)
+        setPadding(padding, padding, padding, padding)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setOnClickListener { finish() }
+    }
+
+    private fun hideSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     private fun reportClosed() {
         if (reported || source.isEmpty()) {
@@ -107,8 +173,8 @@ class FullscreenPlayerActivity : AppCompatActivity() {
         reported = true
         MediaPlayerManager.onPresentedPlayerClosed(
             source,
-            maxOf(0, lastPosition) / 1000.0,
-            maxOf(0, lastDuration) / 1000.0,
+            lastPosition / 1000.0,
+            lastDuration / 1000.0,
             finished,
         )
     }
