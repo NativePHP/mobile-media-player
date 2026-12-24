@@ -2,24 +2,38 @@
 
 namespace NativePHP\MediaPlayer;
 
+use Stringable;
+
 class MediaPlayer
 {
+    private const FORBIDDEN_HEADERS = [
+        'host',
+        'connection',
+        'content-length',
+        'transfer-encoding',
+        'range',
+        'accept-encoding',
+    ];
+
     /**
      * Start (or replace) playback of a file path or URL on the shared player,
      * from `position` seconds in, at `rate` (1.0 is normal speed, 2.0 twice as fast).
      *
-     * @param  array{loop?: bool, volume?: float, rate?: float, position?: float}  $options
+     * @param  array{loop?: bool, volume?: float, rate?: float, position?: float, headers?: array<string, scalar|Stringable>}  $options
      */
     public function play(string $source, array $options = []): bool
     {
         if (function_exists('nativephp_call')) {
-            $result = nativephp_call('MediaPlayer.Play', json_encode([
+            $payload = [
                 'source' => $source,
                 'loop' => (bool) ($options['loop'] ?? false),
                 'volume' => (float) ($options['volume'] ?? 1.0),
-                'rate' => (float) ($options['rate'] ?? 1.0),
+                'rate' => max(0.25, min(4.0, (float) ($options['rate'] ?? 1.0))),
                 'position' => max(0.0, (float) ($options['position'] ?? 0.0)),
-            ]));
+                'headers' => (object) self::sanitizeHeaders($options['headers'] ?? []),
+            ];
+
+            $result = nativephp_call('MediaPlayer.Play', json_encode($payload));
 
             if ($result) {
                 $decoded = json_decode($result, true);
@@ -141,15 +155,19 @@ class MediaPlayer
      * Pass `position` (seconds) to start part-way through. When the player
      * closes, PresentedPlayerClosed fires with where the viewer stopped.
      *
-     * @param  array{position?: float|int}  $options
+     * @param  array{position?: float|int, rate?: float, headers?: array<string, scalar|Stringable>}  $options
      */
     public function present(string $source, array $options = []): bool
     {
         if (function_exists('nativephp_call')) {
-            $result = nativephp_call('MediaPlayer.Present', json_encode([
+            $payload = [
                 'source' => $source,
                 'position' => max(0.0, (float) ($options['position'] ?? 0.0)),
-            ]));
+                'rate' => max(0.25, min(4.0, (float) ($options['rate'] ?? 1.0))),
+                'headers' => (object) self::sanitizeHeaders($options['headers'] ?? []),
+            ];
+
+            $result = nativephp_call('MediaPlayer.Present', json_encode($payload));
 
             if ($result) {
                 $decoded = json_decode($result, true);
@@ -159,5 +177,49 @@ class MediaPlayer
         }
 
         return false;
+    }
+
+    /**
+     * Normalize HTTP headers to RFC 9110 token names mapped to safe ASCII values.
+     *
+     * @return array<string, string>
+     */
+    public static function sanitizeHeaders(mixed $headers): array
+    {
+        if (! is_array($headers)) {
+            return [];
+        }
+
+        $clean = [];
+        $seenLower = [];
+        foreach ($headers as $name => $value) {
+            if (! is_string($name) || preg_match('/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+$/D', $name) !== 1) {
+                continue;
+            }
+
+            $lower = strtolower($name);
+            if (in_array($lower, self::FORBIDDEN_HEADERS, true)) {
+                continue;
+            }
+
+            if (! is_scalar($value) && ! $value instanceof Stringable) {
+                continue;
+            }
+
+            $value = (string) $value;
+
+            if (! mb_check_encoding($value, 'UTF-8')
+                || preg_match('/[\x00-\x08\x0A-\x1F\x7F-\xFF]/', $value) === 1) {
+                continue;
+            }
+
+            if (isset($seenLower[$lower]) && $seenLower[$lower] !== $name) {
+                unset($clean[$seenLower[$lower]]);
+            }
+            $seenLower[$lower] = $name;
+            $clean[$name] = trim($value, " \t");
+        }
+
+        return $clean;
     }
 }

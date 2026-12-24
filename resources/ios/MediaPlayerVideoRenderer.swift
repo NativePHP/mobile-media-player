@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import SwiftUI
+import UIKit
 
 /// Renderer for the `video_player` element type. Registered by the generated
 /// `PluginRendererRegistration` via `SwiftUIRendererRegistry.shared.register`
@@ -41,6 +42,8 @@ struct MediaPlayerVideoRenderer: View {
         // 1 contain (default), 2 cover, 3 fill — the Image `fit` contract.
         let fit = p.getInt("fit", default: 1)
         let poster = p.getString("poster")
+        let rate = p.getFloat("rate", default: 0)
+        let headersJson = p.getString("headers")
 
         ZStack {
             Color.black
@@ -48,15 +51,8 @@ struct MediaPlayerVideoRenderer: View {
             // Poster permanently underneath. The layer above is transparent
             // until it holds a frame (and again whenever it is detached), so
             // the still shows instead of black without any swap logic.
-            if !poster.isEmpty, let url = MediaPlayerManager.resolveURL(poster) {
-                AsyncImage(url: url) { image in
-                    image.resizable().aspectRatio(contentMode: fit == 2 || fit == 3 ? .fill : .fit)
-                } placeholder: {
-                    Color.black
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .accessibilityHidden(true)
+            if !poster.isEmpty {
+                MediaPlayerPosterView(poster: poster, source: src, headersJson: headersJson, fit: fit)
             }
 
             if let player = model.player {
@@ -87,14 +83,149 @@ struct MediaPlayerVideoRenderer: View {
                 }
             }
         }
-        .task(id: "\(src)|\(autoplay)|\(loop)|\(muted)|\(controls)|\(poster.isEmpty)") {
+        .task(id: "\(src)|\(autoplay)|\(loop)|\(muted)|\(controls)|\(poster.isEmpty)|\(rate)|\(headersJson)") {
             // Gate the first play() on the layer holding a frame only when
             // there is a poster to reveal from; AVKit's VideoPlayer never
             // reports readiness, so it is never gated.
-            model.sync(src: src, autoplay: autoplay, loop: loop, muted: muted, gated: !controls && !poster.isEmpty)
+            model.sync(
+                src: src,
+                autoplay: autoplay,
+                loop: loop,
+                muted: muted,
+                gated: !controls && !poster.isEmpty,
+                rate: rate,
+                headersJson: headersJson
+            )
         }
         .onDisappear {
             model.surfaceGone()
+        }
+    }
+}
+
+/// Loads and displays the poster image behind a video surface. Uses
+/// `URLSession` with custom HTTP headers for remote URLs so protected
+/// poster endpoints authenticate with the same headers as the video source,
+/// while scoping sensitive headers to the source origin across redirects.
+private struct MediaPlayerPosterView: View {
+    let poster: String
+    let source: String
+    let headersJson: String
+    let fit: Int
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                if fit == 3 {
+                    Image(uiImage: image)
+                        .resizable()
+                } else {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: fit == 2 ? .fill : .fit)
+                }
+            } else {
+                Color.black
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .accessibilityHidden(true)
+        .task(id: "\(poster)|\(headersJson)|\(source)") {
+            image = nil
+            guard let posterURL = MediaPlayerManager.resolveURL(poster) else { return }
+
+            if posterURL.isFileURL {
+                let path = posterURL.path
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    UIImage(contentsOfFile: path)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = loaded
+                return
+            }
+
+            let scheme = posterURL.scheme?.lowercased()
+            guard scheme == "http" || scheme == "https" else { return }
+
+            let headers = MediaPlayerManager.parseHeaders(headersJson)
+            let sourceURL = MediaPlayerManager.resolveURL(source)
+            var request = URLRequest(url: posterURL)
+            request.httpShouldHandleCookies = false
+            PosterRedirectDelegate.applyHeaders(headers, from: sourceURL, to: posterURL, on: &request)
+
+            let delegate = PosterRedirectDelegate(sourceURL: sourceURL, headers: headers)
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
+                guard !Task.isCancelled else { return }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    return
+                }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    UIImage(data: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = decoded
+            } catch {
+                // Ignore cancellation and transient network errors; black placeholder remains.
+            }
+        }
+    }
+}
+
+/// Filters sensitive headers on every HTTP redirect hop when loading a poster.
+private final class PosterRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    private let sourceURL: URL?
+    private let headers: [String: String]
+
+    init(sourceURL: URL?, headers: [String: String]) {
+        self.sourceURL = sourceURL
+        self.headers = headers
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        redirected.httpShouldHandleCookies = false
+        Self.applyHeaders(headers, from: sourceURL, to: redirected.url, on: &redirected)
+        completionHandler(redirected)
+    }
+
+    static func applyHeaders(
+        _ headers: [String: String],
+        from sourceURL: URL?,
+        to targetURL: URL?,
+        on request: inout URLRequest
+    ) {
+        if let existing = request.allHTTPHeaderFields {
+            for key in existing.keys where MediaPlayerManager.isSensitiveHeader(key) {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+        request.setValue(nil, forHTTPHeaderField: "Cookie")
+        request.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+
+        let allowSensitive: Bool
+        if let targetURL {
+            allowSensitive = MediaPlayerManager.shouldSendSensitiveHeaders(from: sourceURL, to: targetURL)
+        } else {
+            allowSensitive = false
+        }
+
+        for (key, value) in headers {
+            if MediaPlayerManager.isSensitiveHeader(key) && !allowSensitive {
+                continue
+            }
+            request.setValue(value, forHTTPHeaderField: key)
         }
     }
 }
@@ -117,8 +248,12 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
     @Published var attached = false
 
     private var configuredSource: String = ""
+    private var configuredKey: String = ""
+    private var configuredHeaders: [String: String] = [:]
+    private var configuredRate: Float = 0
     private var autoplay = false
     private var loop = false
+    private var rate: Float = 0
     /// Fraction of the surface inside its scroll viewport. Unknown until
     /// the first layout — nothing plays before it is measured.
     private var visibleFraction: Double?
@@ -153,31 +288,63 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
         }
     }
 
-    func sync(src: String, autoplay: Bool, loop: Bool, muted: Bool, gated: Bool) {
+    func sync(
+        src: String,
+        autoplay: Bool,
+        loop: Bool,
+        muted: Bool,
+        gated: Bool,
+        rate: Float = 0,
+        headersJson: String = ""
+    ) {
         guard !src.isEmpty else { return }
 
         self.autoplay = autoplay
         self.loop = loop
         self.gated = gated
+        self.rate = rate
 
-        if player == nil || src != configuredSource {
+        let headers = MediaPlayerManager.parseHeaders(headersJson)
+        let key = MediaPlayerManager.makeSourceKey(source: src, headers: headers)
+        if player == nil || key != configuredKey {
             if let old = player {
                 MediaPlayerManager.shared.release(player: old)
             }
             configuredSource = src
+            configuredKey = key
+            configuredHeaders = headers
             playing = false
             playWhenReady = false
             readyFallback?.cancel()
-            player = makePlayer(src: src)
+
+            player = makePlayer(src: src, headers: headers)
+        } else {
+            configuredHeaders = headers
         }
 
         player?.isMuted = muted
+        if rate != configuredRate {
+            if rate > 0 {
+                let clamped = MediaPlayerManager.clamped(rate)
+                player?.defaultRate = clamped
+                if let player, MediaPlayerManager.shared.isAdopted(player) {
+                    MediaPlayerManager.shared.setRate(clamped)
+                }
+            } else if configuredRate > 0 {
+                player?.defaultRate = 1.0
+                if let player, MediaPlayerManager.shared.isAdopted(player) {
+                    MediaPlayerManager.shared.setRate(1.0)
+                }
+            }
+            configuredRate = rate
+        }
         apply()
     }
 
     func setVisibleFraction(_ fraction: Double) {
         let was = visibleFraction
         visibleFraction = fraction
+
         let onScreen = fraction >= Self.attachAt
         if attached != onScreen {
             attached = onScreen
@@ -253,7 +420,14 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
                 // don't starve it on a slow connection.
                 player.currentItem?.preferredForwardBufferDuration = 0
                 let holdPlay = autoplay && gated && !layerLive
-                MediaPlayerManager.shared.adopt(player: player, source: configuredSource, loop: loop, autoplay: autoplay && !holdPlay)
+                MediaPlayerManager.shared.adopt(
+                    player: player,
+                    source: configuredSource,
+                    loop: loop,
+                    autoplay: autoplay && !holdPlay,
+                    rate: rate > 0 ? rate : nil,
+                    headers: configuredHeaders
+                )
                 if holdPlay {
                     playWhenReady = true
                     // A layer that never reports (failed decode, audio-only)
@@ -267,6 +441,15 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
                     readyFallback = fallback
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: fallback)
                 }
+            } else if MediaPlayerManager.shared.isAdopted(player) {
+                MediaPlayerManager.shared.adopt(
+                    player: player,
+                    source: configuredSource,
+                    loop: loop,
+                    autoplay: false,
+                    rate: rate > 0 ? rate : nil,
+                    headers: configuredHeaders
+                )
             }
         } else if fraction < Self.pauseBelow {
             if playing {
@@ -282,10 +465,14 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
         }
     }
 
-    private func makePlayer(src: String) -> AVPlayer? {
-        guard let url = MediaPlayerManager.resolveURL(src) else { return nil }
+    private func makePlayer(src: String, headers: [String: String]) -> AVPlayer? {
+        guard let item = MediaPlayerManager.makePlayerItem(
+            source: src,
+            headers: headers
+        ) else {
+            return nil
+        }
 
-        let item = AVPlayerItem(url: url)
         // A short lead: enough to start instantly when the surface scrolls
         // in, small enough that four buffering neighbours don't starve the
         // page being watched. Lifted to "as much as you like" on adoption.
@@ -293,6 +480,9 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
 
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
+        if rate > 0 {
+            player.defaultRate = MediaPlayerManager.clamped(rate)
+        }
         return player
     }
 

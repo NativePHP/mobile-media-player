@@ -157,14 +157,105 @@ describe('assertRateSet()', function () {
 });
 
 describe('play() options', function () {
-    it('sends the speed and where to start, with defaults', function () {
+    it('sends the speed, position, and sanitized headers with defaults', function () {
         (new MediaPlayer)->play('/tmp/a.wav');
-        (new MediaPlayer)->play('/tmp/b.wav', ['rate' => 1.5, 'position' => 12.5]);
+        (new MediaPlayer)->play('/tmp/b.wav', [
+            'rate' => 9.0,
+            'position' => 12.5,
+            'headers' => [
+                'Referer' => 'https://example.com',
+                '' => 'skip',
+                'Host' => 'evil.example',
+                'X-Bad' => "a\r\nb",
+            ],
+        ]);
 
         $calls = $this->bridge->callsTo('MediaPlayer.Play');
 
-        expect($calls[0]['params'])->toMatchArray(['rate' => 1.0, 'position' => 0.0])
-            ->and($calls[1]['params'])->toMatchArray(['rate' => 1.5, 'position' => 12.5]);
+        expect($calls[0]['params'])->toMatchArray([
+            'rate' => 1.0,
+            'position' => 0.0,
+            'headers' => [],
+        ])
+            ->and($calls[1]['params'])->toMatchArray([
+                'rate' => 4.0,
+                'position' => 12.5,
+                'headers' => ['Referer' => 'https://example.com'],
+            ]);
+
+        $this->bridge->assertPlayed('/tmp/b.wav', ['Referer' => 'https://example.com']);
+    });
+
+    it('asserts expected headers on assertPlayed()', function () {
+        (new MediaPlayer)->play('https://example.com/stream.m3u8', [
+            'headers' => ['Authorization' => 'Bearer tok', 'Referer' => 'https://example.com'],
+        ]);
+
+        $this->bridge->assertPlayed(
+            'https://example.com/stream.m3u8',
+            ['Referer' => 'https://example.com', 'Authorization' => 'Bearer tok']
+        );
+        $this->bridge->assertPlayed(
+            expectedHeaders: ['Authorization' => 'Bearer tok', 'Referer' => 'https://example.com']
+        );
+
+        expect(fn () => $this->bridge->assertPlayed(
+            'https://example.com/stream.m3u8',
+            ['Authorization' => 'Bearer wrong']
+        ))->toThrow(AssertionFailedError::class, 'Bearer wrong');
+    });
+});
+
+describe('present() options and assertPresented()', function () {
+    it('sends position, rate, and sanitized headers with defaults and without pip', function () {
+        (new MediaPlayer)->present('https://example.com/a.mp4');
+        (new MediaPlayer)->present('https://example.com/b.m3u8', [
+            'position' => 30.0,
+            'rate' => 0.1,
+            'headers' => [
+                'User-Agent' => 'App/1.0',
+                'Range' => 'bytes=0-10',
+                'Bad Name' => 'skip',
+            ],
+        ]);
+
+        $calls = $this->bridge->callsTo('MediaPlayer.Present');
+
+        expect($calls[0]['params'])->toMatchArray([
+            'source' => 'https://example.com/a.mp4',
+            'position' => 0.0,
+            'rate' => 1.0,
+            'headers' => [],
+        ])
+            ->and($calls[0]['params'])->not->toHaveKey('pip')
+            ->and($calls[1]['params'])->toMatchArray([
+                'source' => 'https://example.com/b.m3u8',
+                'position' => 30.0,
+                'rate' => 0.25,
+                'headers' => ['User-Agent' => 'App/1.0'],
+            ])
+            ->and($calls[1]['params'])->not->toHaveKey('pip');
+
+        $this->bridge->assertPresented();
+        $this->bridge->assertPresented('https://example.com/b.m3u8');
+        $this->bridge->assertPresented('https://example.com/b.m3u8', ['User-Agent' => 'App/1.0']);
+    });
+
+    it('fails assertPresented() when nothing, a different source, or wrong headers were presented', function () {
+        expect(fn () => $this->bridge->assertPresented())
+            ->toThrow(AssertionFailedError::class);
+
+        (new MediaPlayer)->present('https://example.com/actual.mp4', [
+            'headers' => ['Referer' => 'https://example.com'],
+        ]);
+
+        expect(fn () => $this->bridge->assertPresented('https://example.com/expected.mp4'))
+            ->toThrow(AssertionFailedError::class, 'actual.mp4');
+
+        expect(fn () => $this->bridge->assertPresented(
+            'https://example.com/actual.mp4',
+            ['Referer' => 'https://wrong.example']
+        ))->toThrow(AssertionFailedError::class, 'wrong.example');
     });
 });
 

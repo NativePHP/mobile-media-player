@@ -18,6 +18,7 @@ enum MediaPlayerFunctions {
     ///   - volume: (optional) float - Playback volume 0.0 - 1.0 (default: 1.0)
     ///   - rate: (optional) float - How fast it plays, 1.0 being normal speed (default: 1.0)
     ///   - position: (optional) float - Seconds in to start from (default: 0)
+    ///   - headers: (optional) map<string,string> - Custom HTTP headers
     /// Returns:
     ///   - success: boolean - True if playback started
     /// Events:
@@ -29,10 +30,11 @@ enum MediaPlayerFunctions {
                 throw BridgeError.invalidParameters("source is required")
             }
 
-            let loop = parameters["loop"] as? Bool ?? false
+            let loop = MediaPlayerFunctions.boolParam(parameters["loop"], default: false)
             let volume = (parameters["volume"] as? NSNumber)?.floatValue ?? 1.0
             let rate = (parameters["rate"] as? NSNumber)?.floatValue ?? 1.0
             let position = (parameters["position"] as? NSNumber)?.doubleValue ?? 0
+            let headers = MediaPlayerManager.parseHeaders(parameters["headers"])
 
             print("🎬 Starting media playback: \(source)")
 
@@ -40,7 +42,14 @@ enum MediaPlayerFunctions {
             let semaphore = DispatchSemaphore(value: 0)
 
             DispatchQueue.main.async {
-                success = MediaPlayerManager.shared.play(source: source, loop: loop, volume: volume, rate: rate, position: position)
+                success = MediaPlayerManager.shared.play(
+                    source: source,
+                    loop: loop,
+                    volume: volume,
+                    rate: rate,
+                    position: position,
+                    headers: headers
+                )
                 semaphore.signal()
             }
 
@@ -183,6 +192,9 @@ enum MediaPlayerFunctions {
     /// boilerplate as the browser / camera plugins).
     /// Parameters:
     ///   - source: string - File path or URL to play
+    ///   - position: (optional) float - Seconds in to start from (default: 0)
+    ///   - rate: (optional) float - Playback speed clamped to 0.25..4.0 (default: 1.0)
+    ///   - headers: (optional) map<string,string> - Custom HTTP headers
     /// Returns:
     ///   - success: boolean - True if the player was presented
     class Present: BridgeFunction {
@@ -191,9 +203,16 @@ enum MediaPlayerFunctions {
                 throw BridgeError.invalidParameters("source is required")
             }
 
-            guard let url = MediaPlayerManager.resolveURL(source) else {
+            guard MediaPlayerManager.resolveURL(source) != nil else {
                 throw BridgeError.invalidParameters("Could not resolve source URL")
             }
+
+            let position = (parameters["position"] as? Double)
+                ?? (parameters["position"] as? NSNumber)?.doubleValue
+                ?? 0
+            let rate = (parameters["rate"] as? NSNumber)?.floatValue ?? 1.0
+            let clampedRate = MediaPlayerManager.clamped(rate)
+            let headers = MediaPlayerManager.parseHeaders(parameters["headers"])
 
             print("🎬 Presenting full-screen player: \(source)")
 
@@ -205,36 +224,41 @@ enum MediaPlayerFunctions {
                 MediaPlayerManager.shared.stop()
                 MediaPlayerManager.shared.configureAudioSession()
 
-                guard let windowScene = UIApplication.shared.connectedScenes
-                        .compactMap({ $0 as? UIWindowScene })
-                        .first(where: { $0.activationState == .foregroundActive })
-                        ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
-                      let rootVC = windowScene.windows
-                        .first(where: { $0.isKeyWindow })?
-                        .rootViewController else {
+                guard let topVC = MediaPlayerFunctions.topViewController() else {
                     print("❌ Failed to get root view controller")
                     semaphore.signal()
                     return
                 }
 
-                // Find the topmost view controller
-                var topVC = rootVC
-                while let presented = topVC.presentedViewController {
-                    topVC = presented
+                guard let item = MediaPlayerManager.makePlayerItem(
+                    source: source,
+                    headers: headers
+                ) else {
+                    print("❌ Failed to create player item for source: \(source)")
+                    semaphore.signal()
+                    return
                 }
 
-                let player = AVPlayer(url: url)
+                let player = AVPlayer(playerItem: item)
+                player.defaultRate = clampedRate
+
                 let playerVC = PresentedPlayerViewController(source: source)
                 playerVC.player = player
                 playerVC.modalPresentationStyle = .fullScreen
 
-                let position = (parameters["position"] as? Double) ?? (parameters["position"] as? NSNumber)?.doubleValue ?? 0
                 if position > 0 {
-                    player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    player.seek(
+                        to: CMTime(seconds: position, preferredTimescale: 600),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    )
                 }
 
                 topVC.present(playerVC, animated: true) {
                     player.play()
+                    if clampedRate != 1.0 {
+                        player.rate = clampedRate
+                    }
                     success = true
                     semaphore.signal()
                 }
@@ -244,6 +268,43 @@ enum MediaPlayerFunctions {
 
             return ["success": success]
         }
+    }
+
+    // MARK: - Parameter & Presentation Helpers
+
+    static func boolParam(_ value: Any?, default defaultValue: Bool) -> Bool {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        if let s = value as? String {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1":
+                return true
+            case "false", "0":
+                return false
+            default:
+                return defaultValue
+            }
+        }
+        return defaultValue
+    }
+
+    static func topViewController() -> UIViewController? {
+        guard let windowScene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive })
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let rootVC = windowScene.windows
+                .first(where: { $0.isKeyWindow })?
+                .rootViewController
+                ?? windowScene.windows.first?.rootViewController else {
+            return nil
+        }
+
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        return topVC
     }
 }
 

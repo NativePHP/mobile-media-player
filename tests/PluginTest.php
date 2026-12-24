@@ -1,5 +1,7 @@
 <?php
 
+use Native\Mobile\Edge\CallbackRegistry;
+use NativePHP\MediaPlayer\Elements\VideoPlayer;
 use NativePHP\MediaPlayer\MediaPlayer;
 
 beforeEach(function () {
@@ -48,6 +50,8 @@ describe('Plugin Manifest', function () {
         expect($names)->toContain('MediaPlayer.SetRate');
         expect($names)->toContain('MediaPlayer.GetStatus');
         expect($names)->toContain('MediaPlayer.Present');
+        expect($names)->not->toContain('MediaPlayer.StartPip');
+        expect($names)->not->toContain('MediaPlayer.StopPip');
     });
 
     it('registers the video_player component', function () {
@@ -73,13 +77,32 @@ describe('Plugin Manifest', function () {
         expect($component['self_closing'])->toBeTrue();
     });
 
-    it('pulls in the Coil GIF decoder for Android', function () {
+    it('pulls in the Coil GIF decoder and Media3 HLS/OkHttp dependencies for Android', function () {
         $manifest = json_decode(file_get_contents($this->manifestPath), true);
+        $deps = $manifest['android']['dependencies']['implementation'];
 
         // Core ships coil-compose but not the animated decoder, so without
         // this dependency animated_image would render a still first frame.
-        expect($manifest['android']['dependencies']['implementation'])
-            ->toContain('io.coil-kt.coil3:coil-gif:3.1.0');
+        expect($deps)->toContain('io.coil-kt.coil3:coil-gif:3.1.0');
+        expect($deps)->toContain('androidx.media3:media3-exoplayer:1.5.1');
+        expect($deps)->toContain('androidx.media3:media3-exoplayer-hls:1.5.1');
+        expect($deps)->toContain('androidx.media3:media3-datasource:1.5.1');
+        expect($deps)->toContain('androidx.media3:media3-datasource-okhttp:1.5.1');
+        expect($deps)->toContain('androidx.media3:media3-ui:1.5.1');
+        expect($deps)->toContain('com.squareup.okhttp3:okhttp:4.12.0');
+    });
+
+    it('does not declare hooks or iOS background modes', function () {
+        $manifest = json_decode(file_get_contents($this->manifestPath), true);
+
+        expect($manifest)->not->toHaveKey('hooks');
+        expect($manifest['ios'])->not->toHaveKey('background_modes');
+    });
+
+    it('does not ship a duplicate AndroidManifest.xml alongside nativephp.json activities', function () {
+        $androidManifest = $this->pluginPath.'/resources/android/AndroidManifest.xml';
+
+        expect(file_exists($androidManifest))->toBeFalse();
     });
 
     it('ships a renderer file for every component on both platforms', function () {
@@ -97,9 +120,11 @@ describe('Plugin Manifest', function () {
 
     it('declares the fullscreen player activity', function () {
         $manifest = json_decode(file_get_contents($this->manifestPath), true);
-        $names = array_column($manifest['android']['activities'], 'name');
+        $activity = collect($manifest['android']['activities'])
+            ->firstWhere('name', 'com.nativephp.plugins.media_player.FullscreenPlayerActivity');
 
-        expect($names)->toContain('com.nativephp.plugins.media_player.FullscreenPlayerActivity');
+        expect($activity)->not->toBeNull();
+        expect($activity['configChanges'])->toBe('orientation|screenSize|keyboardHidden');
     });
 
     it('registers events', function () {
@@ -213,5 +238,157 @@ describe('MediaPlayer', function () {
         require_once $this->pluginPath.'/src/MediaPlayer.php';
 
         expect((new MediaPlayer)->present('https://example.com/video.mp4', ['position' => 42.5]))->toBeFalse();
+    });
+});
+
+describe('Header sanitization', function () {
+    it('preserves valid headers and casts scalar and Stringable values', function () {
+        $token = new class implements Stringable
+        {
+            public function __toString(): string
+            {
+                return " \tabc-123\t ";
+            }
+        };
+
+        $clean = MediaPlayer::sanitizeHeaders([
+            'Authorization' => 'Bearer tok',
+            'Referer' => 'https://example.com',
+            'Origin' => 'https://example.com',
+            'Cookie' => 'session=xyz',
+            'User-Agent' => 'MyApp/1.0',
+            'X-Custom-Token' => $token,
+            'X-Num' => 42,
+            'X-Tab' => "a\tb",
+        ]);
+
+        expect($clean)->toBe([
+            'Authorization' => 'Bearer tok',
+            'Referer' => 'https://example.com',
+            'Origin' => 'https://example.com',
+            'Cookie' => 'session=xyz',
+            'User-Agent' => 'MyApp/1.0',
+            'X-Custom-Token' => 'abc-123',
+            'X-Num' => '42',
+            'X-Tab' => "a\tb",
+        ]);
+    });
+
+    it('drops CRLF injection, control chars, non-ASCII, and invalid UTF-8 values', function () {
+        $clean = MediaPlayer::sanitizeHeaders([
+            'X-CRLF' => "a\r\nCookie: b",
+            'X-CR' => "a\rb",
+            'X-LF' => "a\nb",
+            'X-Nul' => "a\0b",
+            'X-Ctrl' => "a\x1fb",
+            'X-Del' => "a\x7fb",
+            'X-NonAscii' => 'café',
+            'X-InvalidUtf8' => "\xFF\xFE",
+            'X-Array' => ['nested'],
+            'X-Null' => null,
+            'X-Valid' => 'ok',
+        ]);
+
+        expect($clean)->toBe(['X-Valid' => 'ok']);
+    });
+
+    it('drops invalid header names and forbidden transport headers case-insensitively', function () {
+        $clean = MediaPlayer::sanitizeHeaders([
+            '' => 'empty',
+            'Bad Name' => 'space',
+            'Bad:Name' => 'colon',
+            ' Leading' => 'leading-space',
+            'Trailing ' => 'trailing-space',
+            "X-Newline\r\n" => 'crlf-name',
+            "X-LfName\n" => 'lf-name',
+            "Host\n" => 'lf-host',
+            0 => 'numeric-key',
+            'Host' => 'evil.example',
+            'host' => 'evil.example',
+            'Range' => 'bytes=0-1',
+            'Content-Length' => '99',
+            'Connection' => 'close',
+            'Transfer-Encoding' => 'chunked',
+            'Accept-Encoding' => 'identity',
+            'referer' => 'https://first.example',
+            'Referer' => 'https://second.example',
+            'X-Safe' => 'kept',
+        ]);
+
+        expect($clean)->toBe([
+            'Referer' => 'https://second.example',
+            'X-Safe' => 'kept',
+        ]);
+    });
+
+    it('returns an empty array for non-array header inputs', function () {
+        expect(MediaPlayer::sanitizeHeaders(null))->toBe([])
+            ->and(MediaPlayer::sanitizeHeaders('Referer: https://example.com'))->toBe([]);
+    });
+});
+
+describe('VideoPlayer element serialization', function () {
+    it('serializes headers as JSON strings and clamps rate', function () {
+        $registry = new CallbackRegistry;
+
+        $el = VideoPlayer::make('https://example.com/master.m3u8')
+            ->rate(8.0)
+            ->headers([
+                'Referer' => 'https://example.com',
+                '' => 'ignored',
+                'Host' => 'blocked.example',
+                'X-Inject' => "bad\r\nHeader: 1",
+                'X-Num' => 42,
+            ]);
+
+        $props = $el->toArray($registry)['props'];
+
+        expect($props['rate'])->toBe(4.0)
+            ->and($props)->not->toHaveKey('pip')
+            ->and($props['headers'])->toBe('{"Referer":"https://example.com","X-Num":"42"}');
+    });
+
+    it('omits empty headers prop and parses JSON attribute strings', function () {
+        $registry = new CallbackRegistry;
+
+        $el = VideoPlayer::make('https://example.com/video.mp4');
+        $el->applyAttributes([
+            'rate' => '0.1',
+            'headers' => '{"Authorization":"Bearer tok"}',
+        ]);
+
+        $props = $el->toArray($registry)['props'];
+        expect($props['rate'])->toBe(0.25)
+            ->and($props)->not->toHaveKey('pip')
+            ->and($props['headers'])->toBe('{"Authorization":"Bearer tok"}');
+
+        $el->headers([]);
+        $propsAfterClear = $el->toArray($registry)['props'];
+        expect($propsAfterClear)->not->toHaveKey('headers');
+    });
+
+    it('unsets headers prop instead of storing false on invalid UTF-8 or rejected headers', function () {
+        $registry = new CallbackRegistry;
+
+        $el = VideoPlayer::make('https://example.com/video.mp4')
+            ->headers(['Referer' => 'https://example.com']);
+
+        $el->headers(['X-Bad' => "\xFF\xFE"]);
+        $props = $el->toArray($registry)['props'];
+
+        expect($props)->not->toHaveKey('headers');
+    });
+
+    it('ignores invalid JSON strings for headers attribute', function () {
+        $registry = new CallbackRegistry;
+
+        $el = VideoPlayer::make('https://example.com/video.mp4');
+        $el->applyAttributes([
+            'headers' => '{bad json',
+        ]);
+
+        $props = $el->toArray($registry)['props'];
+        expect($props)->not->toHaveKey('headers')
+            ->and($props)->not->toHaveKey('pip');
     });
 });
