@@ -72,17 +72,23 @@
             "android": "com.nativephp.plugins.media_player.MediaPlayerFunctions.Present",
             "ios": "MediaPlayerFunctions.Present",
             "description": "Present a full-screen system player for a file path or URL"
+        },
+        {
+            "name": "MediaPlayer.StartPip",
+            "android": "com.nativephp.plugins.media_player.MediaPlayerFunctions.StartPip",
+            "ios": "MediaPlayerFunctions.StartPip",
+            "description": "Enter Picture-in-Picture mode for the active player when supported"
+        },
+        {
+            "name": "MediaPlayer.StopPip",
+            "android": "com.nativephp.plugins.media_player.MediaPlayerFunctions.StopPip",
+            "ios": "MediaPlayerFunctions.StopPip",
+            "description": "Exit Picture-in-Picture mode or close a presented PiP player"
         }
     ],
     "android": {
         "min_version": 26,
-        "activities": [
-            {
-                "name": "com.nativephp.plugins.media_player.FullscreenPlayerActivity",
-                "theme": "@style/Theme.AppCompat.NoActionBar",
-                "configChanges": "orientation|screenSize|keyboardHidden"
-            }
-        ],
+        "activities": [],
         "dependencies": {
             "implementation": [
                 "androidx.media3:media3-exoplayer:1.5.1",

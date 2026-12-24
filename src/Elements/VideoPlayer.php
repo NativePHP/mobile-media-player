@@ -49,6 +49,9 @@ class VideoPlayer extends Element
         if (isset($attrs['muted'])) {
             $this->muted(filter_var($attrs['muted'], FILTER_VALIDATE_BOOLEAN));
         }
+        if (isset($attrs['pip'])) {
+            $this->pip(filter_var($attrs['pip'], FILTER_VALIDATE_BOOLEAN));
+        }
         // Same contract as Image: 1 contain (default), 2 cover, 3 fill.
         // `object-cover` / `object-contain` / `object-fill` classes land
         // here too — the collector folds Tailwind-derived attrs in.
@@ -104,6 +107,17 @@ class VideoPlayer extends Element
     public function muted(bool $value = true): static
     {
         $this->videoProps['muted'] = $value;
+
+        return $this;
+    }
+
+    /**
+     * Enable Picture-in-Picture on iOS (inline Compose surfaces on Android
+     * share MainActivity, so Android PiP is scoped to MediaPlayer::present()).
+     */
+    public function pip(bool $pip = true): static
+    {
+        $this->videoProps['pip'] = $pip;
 
         return $this;
     }

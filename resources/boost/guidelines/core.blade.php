@@ -42,9 +42,21 @@ MediaPlayer::present(storage_path('app/videos/intro.mp4'), [
     'position' => 0.0,
     'rate' => 1.0,
     'headers' => ['Referer' => 'https://example.com'],
+    'pip' => false, // true to enable PiP (iOS and Android 8.0+)
 ]);
+
+MediaPlayer::startPip();
+MediaPlayer::stopPip();
 </code-snippet>
 @endverbatim
+
+### Picture-in-Picture
+
+- Opt-in (`false` by default). On `MediaPlayer::present($url, ['pip' => true])` it works on iOS and Android 8.0+. On `<video-player :src="$url" pip />` it is **iOS-only** because Android inline Compose surfaces share `MainActivity` with the app UI (Android PiP is scoped to `MediaPlayer::present()`).
+- **iOS opt-in setup:** the plugin does not force `UIBackgroundModes` (avoiding App Store Guideline 2.5.4 issues). Apps enabling PiP on iOS must add `'permissions' => ['UIBackgroundModes' => ['audio']]` in `config/nativephp.php`. Side effects: headless `MediaPlayer::play()` can also continue in the background, and removing the merged entry later requires a clean `php artisan native:install ios` rebuild. At runtime on iOS, PiP is only enabled when `Info.plist` includes `audio` in `UIBackgroundModes`.
+- `startPip()` enters PiP programmatically on Android `present()` (`pip: true`) and on iOS bare `<video-player :controls="false" pip />` surfaces (on iOS `AVPlayerViewController`, i.e. `present()` and `controls=true` `<video-player>`, PiP starts via Apple's native PiP button or swiping home).
+- `stopPip()` exits PiP back inline on an iOS inline `<video-player>`, and closes a presented full-screen player (`MediaPlayer::present()`) on both iOS and Android while firing `PresentedPlayerClosed` with the viewer's position.
+- Test helpers: `assertPipStarted()` and `assertPipStopped()`.
 
 ### Inline Video Element (native/Edge views)
 
@@ -57,7 +69,7 @@ MediaPlayer::present(storage_path('app/videos/intro.mp4'), [
 </code-snippet>
 @endverbatim
 
-Attributes: `src` (path/URL), `controls` (default true), `autoplay` (default false), `loop` (default false), `muted` (default false), `rate` (`0.25`–`4.0`), `headers` (array or JSON object string). Sizing follows layout classes (`w-*`/`h-*`/`aspect-*`) like `Image`.
+Attributes: `src` (path/URL), `controls` (default true), `autoplay` (default false), `loop` (default false), `muted` (default false), `pip` (default false, iOS-only), `rate` (`0.25`–`4.0`), `headers` (array or JSON object string). Sizing follows layout classes (`w-*`/`h-*`/`aspect-*`) like `Image`.
 
 ### Handling Playback Events
 

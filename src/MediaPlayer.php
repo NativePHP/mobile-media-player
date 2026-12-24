@@ -152,10 +152,12 @@ class MediaPlayer
      * Present a full-screen system player (AVPlayerViewController on iOS,
      * a full-screen playback activity on Android). The user dismisses it natively.
      *
-     * Pass `position` (seconds) to start part-way through. When the player
-     * closes, PresentedPlayerClosed fires with where the viewer stopped.
+     * Pass `position` (seconds) to start part-way through, or `pip` to allow
+     * Picture-in-Picture on iOS and Android 8.0+ (on iOS, the app must also
+     * enable `UIBackgroundModes: ['audio']`). When the player closes,
+     * PresentedPlayerClosed fires with where the viewer stopped.
      *
-     * @param  array{position?: float|int, rate?: float, headers?: array<string, scalar|Stringable>}  $options
+     * @param  array{position?: float|int, rate?: float, headers?: array<string, scalar|Stringable>, pip?: bool}  $options
      */
     public function present(string $source, array $options = []): bool
     {
@@ -165,9 +167,47 @@ class MediaPlayer
                 'position' => max(0.0, (float) ($options['position'] ?? 0.0)),
                 'rate' => max(0.25, min(4.0, (float) ($options['rate'] ?? 1.0))),
                 'headers' => (object) self::sanitizeHeaders($options['headers'] ?? []),
+                'pip' => (bool) ($options['pip'] ?? false),
             ];
 
             $result = nativephp_call('MediaPlayer.Present', json_encode($payload));
+
+            if ($result) {
+                $decoded = json_decode($result, true);
+
+                return (bool) ($decoded['success'] ?? false);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Enter Picture-in-Picture mode for the active player when supported.
+     */
+    public function startPip(): bool
+    {
+        if (function_exists('nativephp_call')) {
+            $result = nativephp_call('MediaPlayer.StartPip', json_encode([]));
+
+            if ($result) {
+                $decoded = json_decode($result, true);
+
+                return (bool) ($decoded['success'] ?? false);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Exit Picture-in-Picture mode back inline (iOS inline player), or close
+     * an active presented full-screen player (iOS and Android).
+     */
+    public function stopPip(): bool
+    {
+        if (function_exists('nativephp_call')) {
+            $result = nativephp_call('MediaPlayer.StopPip', json_encode([]));
 
             if ($result) {
                 $decoded = json_decode($result, true);

@@ -177,11 +177,13 @@ describe('play() options', function () {
             'position' => 0.0,
             'headers' => [],
         ])
+            ->and($calls[0]['params'])->not->toHaveKey('pip')
             ->and($calls[1]['params'])->toMatchArray([
                 'rate' => 4.0,
                 'position' => 12.5,
                 'headers' => ['Referer' => 'https://example.com'],
-            ]);
+            ])
+            ->and($calls[1]['params'])->not->toHaveKey('pip');
 
         $this->bridge->assertPlayed('/tmp/b.wav', ['Referer' => 'https://example.com']);
     });
@@ -207,11 +209,12 @@ describe('play() options', function () {
 });
 
 describe('present() options and assertPresented()', function () {
-    it('sends position, rate, and sanitized headers with defaults and without pip', function () {
+    it('sends position, rate, sanitized headers, and pip defaulting to false', function () {
         (new MediaPlayer)->present('https://example.com/a.mp4');
         (new MediaPlayer)->present('https://example.com/b.m3u8', [
             'position' => 30.0,
             'rate' => 0.1,
+            'pip' => true,
             'headers' => [
                 'User-Agent' => 'App/1.0',
                 'Range' => 'bytes=0-10',
@@ -226,15 +229,15 @@ describe('present() options and assertPresented()', function () {
             'position' => 0.0,
             'rate' => 1.0,
             'headers' => [],
+            'pip' => false,
         ])
-            ->and($calls[0]['params'])->not->toHaveKey('pip')
             ->and($calls[1]['params'])->toMatchArray([
                 'source' => 'https://example.com/b.m3u8',
                 'position' => 30.0,
                 'rate' => 0.25,
                 'headers' => ['User-Agent' => 'App/1.0'],
-            ])
-            ->and($calls[1]['params'])->not->toHaveKey('pip');
+                'pip' => true,
+            ]);
 
         $this->bridge->assertPresented();
         $this->bridge->assertPresented('https://example.com/b.m3u8');
@@ -256,6 +259,24 @@ describe('present() options and assertPresented()', function () {
             'https://example.com/actual.mp4',
             ['Referer' => 'https://wrong.example']
         ))->toThrow(AssertionFailedError::class, 'wrong.example');
+    });
+});
+
+describe('assertPipStarted() and assertPipStopped()', function () {
+    it('passes after startPip() and stopPip()', function () {
+        (new MediaPlayer)->startPip();
+        (new MediaPlayer)->stopPip();
+
+        $this->bridge->assertPipStarted();
+        $this->bridge->assertPipStopped();
+    });
+
+    it('fails when PiP was never started or stopped', function () {
+        expect(fn () => $this->bridge->assertPipStarted())
+            ->toThrow(AssertionFailedError::class);
+
+        expect(fn () => $this->bridge->assertPipStopped())
+            ->toThrow(AssertionFailedError::class);
     });
 });
 

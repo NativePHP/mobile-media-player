@@ -1,9 +1,14 @@
 package com.nativephp.plugins.media_player
 
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Rational
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -44,6 +49,9 @@ object MediaPlayerManager {
     private const val PRESENTED_PLAYER_CLOSED_EVENT = "NativePHP\\MediaPlayer\\Events\\PresentedPlayerClosed"
     private const val PLAYBACK_ERROR_EVENT = "NativePHP\\MediaPlayer\\Events\\PlaybackError"
 
+    private const val MIN_PIP_ASPECT = 0.42f
+    private const val MAX_PIP_ASPECT = 2.38f
+
     private var headlessPlayer: ExoPlayer? = null
     private var headlessListener: Player.Listener? = null
 
@@ -52,6 +60,7 @@ object MediaPlayerManager {
     private var elementPlayer: WeakReference<Player>? = null
 
     private var activityRef: WeakReference<FragmentActivity>? = null
+    private var presentedActivityRef: WeakReference<FullscreenPlayerActivity>? = null
 
     @Volatile
     var source: String? = null
@@ -96,6 +105,7 @@ object MediaPlayerManager {
         release()
 
         activityRef = WeakReference(activity)
+        closePresentedPlayer()
 
         val clampedVolume = volume.coerceIn(0f, 1f)
         val clampedRate = rate.coerceIn(0.25f, 4f)
@@ -287,6 +297,78 @@ object MediaPlayerManager {
             "source" to (source ?: "")
         )
     }
+
+    // MARK: - Picture-in-Picture (scoped to FullscreenPlayerActivity)
+
+    fun supportsPip(context: Context): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    fun computePipAspectRatio(player: Player?, fallbackPortrait: Boolean = false): Rational {
+        val size = try {
+            player?.videoSize
+        } catch (_: Exception) {
+            null
+        }
+        var width = size?.width ?: 0
+        var height = size?.height ?: 0
+        val pixelRatio = size?.pixelWidthHeightRatio ?: 1f
+
+        if (width > 0 && height > 0) {
+            if (pixelRatio.isFinite() && pixelRatio > 0f && pixelRatio != 1f) {
+                width = (width * pixelRatio).toInt().coerceAtLeast(1)
+            }
+        } else {
+            width = if (fallbackPortrait) 9 else 16
+            height = if (fallbackPortrait) 16 else 9
+        }
+
+        val ratio = width.toFloat() / height.toFloat()
+        return when {
+            !ratio.isFinite() || ratio <= 0f -> Rational(16, 9)
+            ratio < MIN_PIP_ASPECT -> Rational(42, 100)
+            ratio > MAX_PIP_ASPECT -> Rational(238, 100)
+            else -> Rational(width, height)
+        }
+    }
+
+    fun startPip(): Boolean {
+        return presentedActivityRef?.get()
+            ?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?.enterPipMode() ?: false
+    }
+
+    fun stopPip(): Boolean {
+        val presented = presentedActivityRef?.get()
+            ?.takeIf { !it.isFinishing && !it.isDestroyed && isInPip(it) }
+            ?: return false
+        presented.closeFromPip()
+        return true
+    }
+
+    fun closePresentedPlayer() {
+        val presented = presentedActivityRef?.get()
+            ?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?: return
+        presented.closeImmediately()
+    }
+
+    internal fun attachPresentedActivity(activity: FullscreenPlayerActivity) {
+        if (presentedActivityRef?.get() !== activity) {
+            closePresentedPlayer()
+        }
+        presentedActivityRef = WeakReference(activity)
+    }
+
+    internal fun detachPresentedActivity(activity: FullscreenPlayerActivity) {
+        if (presentedActivityRef?.get() === activity) {
+            presentedActivityRef = null
+        }
+    }
+
+    private fun isInPip(activity: Activity): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode
 
     // MARK: - Element (video_player renderer) adoption
 

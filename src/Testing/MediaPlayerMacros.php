@@ -235,6 +235,16 @@ class MediaPlayerMacros
             return $this;
         });
 
+        /** Assert Picture-in-Picture was started (MediaPlayer::startPip()). */
+        FakeBridge::macro('assertPipStarted', function () {
+            return $this->assertCalled('MediaPlayer.StartPip');
+        });
+
+        /** Assert Picture-in-Picture was stopped (MediaPlayer::stopPip()). */
+        FakeBridge::macro('assertPipStopped', function () {
+            return $this->assertCalled('MediaPlayer.StopPip');
+        });
+
         /** Assert nothing was played (no MediaPlayer::play() call). */
         FakeBridge::macro('assertNothingPlayed', function () {
             return $this->assertNotCalled('MediaPlayer.Play');

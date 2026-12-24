@@ -30,7 +30,7 @@ describe('Plugin Manifest', function () {
         $manifest = json_decode(file_get_contents($this->manifestPath), true);
 
         expect($manifest['bridge_functions'])->toBeArray();
-        expect($manifest['bridge_functions'])->toHaveCount(9);
+        expect($manifest['bridge_functions'])->toHaveCount(11);
 
         foreach ($manifest['bridge_functions'] as $function) {
             expect($function)->toHaveKeys(['name', 'android', 'ios']);
@@ -50,8 +50,8 @@ describe('Plugin Manifest', function () {
         expect($names)->toContain('MediaPlayer.SetRate');
         expect($names)->toContain('MediaPlayer.GetStatus');
         expect($names)->toContain('MediaPlayer.Present');
-        expect($names)->not->toContain('MediaPlayer.StartPip');
-        expect($names)->not->toContain('MediaPlayer.StopPip');
+        expect($names)->toContain('MediaPlayer.StartPip');
+        expect($names)->toContain('MediaPlayer.StopPip');
     });
 
     it('registers the video_player component', function () {
@@ -99,10 +99,36 @@ describe('Plugin Manifest', function () {
         expect($manifest['ios'])->not->toHaveKey('background_modes');
     });
 
-    it('does not ship a duplicate AndroidManifest.xml alongside nativephp.json activities', function () {
-        $androidManifest = $this->pluginPath.'/resources/android/AndroidManifest.xml';
+    it('declares the PiP-capable fullscreen player activity in AndroidManifest.xml without duplicating it in nativephp.json', function () {
+        $manifest = json_decode(file_get_contents($this->manifestPath), true);
+        $jsonActivities = $manifest['android']['activities'] ?? [];
+        $duplicate = collect($jsonActivities)
+            ->firstWhere('name', 'com.nativephp.plugins.media_player.FullscreenPlayerActivity');
 
-        expect(file_exists($androidManifest))->toBeFalse();
+        expect($duplicate)->toBeNull();
+
+        $androidManifest = $this->pluginPath.'/resources/android/AndroidManifest.xml';
+        expect(file_exists($androidManifest))->toBeTrue();
+
+        $xml = file_get_contents($androidManifest);
+        expect($xml)->toContain('android:name="com.nativephp.plugins.media_player.FullscreenPlayerActivity"')
+            ->and($xml)->toContain('android:theme="@style/Theme.AppCompat.NoActionBar"')
+            ->and($xml)->toContain('android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|uiMode|colorMode|fontScale|density"')
+            ->and($xml)->toContain('android:supportsPictureInPicture="true"')
+            ->and($xml)->toContain('android:exported="false"');
+
+        // Verify extraction matches AndroidPluginCompiler::extractManifestEntries()
+        expect(preg_match('/<application[^>]*>(.*?)<\/application>/s', $xml, $appBlock))->toBe(1);
+        preg_match_all(
+            '/<(activity|service|receiver|provider)[^>]*>.*?<\/\1>|<(activity|service|receiver|provider)[^>]*\/>/s',
+            $appBlock[1],
+            $matches
+        );
+
+        expect($matches[0])->toHaveCount(1)
+            ->and($matches[0][0])->toContain('com.nativephp.plugins.media_player.FullscreenPlayerActivity')
+            ->and($matches[0][0])->toContain('android:supportsPictureInPicture="true"')
+            ->and($matches[0][0])->toContain('smallestScreenSize|screenLayout');
     });
 
     it('ships a renderer file for every component on both platforms', function () {
@@ -116,15 +142,6 @@ describe('Plugin Manifest', function () {
             expect(file_exists($ios))->toBeTrue("Missing iOS renderer for {$component['type']}: {$ios}");
             expect(file_exists($kotlin))->toBeTrue("Missing Android renderer for {$component['type']}: {$kotlin}");
         }
-    });
-
-    it('declares the fullscreen player activity', function () {
-        $manifest = json_decode(file_get_contents($this->manifestPath), true);
-        $activity = collect($manifest['android']['activities'])
-            ->firstWhere('name', 'com.nativephp.plugins.media_player.FullscreenPlayerActivity');
-
-        expect($activity)->not->toBeNull();
-        expect($activity['configChanges'])->toBe('orientation|screenSize|keyboardHidden');
     });
 
     it('registers events', function () {
@@ -232,6 +249,8 @@ describe('MediaPlayer', function () {
 
         expect($player->play('https://example.com/video.mp4'))->toBeFalse();
         expect($player->present('https://example.com/video.mp4'))->toBeFalse();
+        expect($player->startPip())->toBeFalse();
+        expect($player->stopPip())->toBeFalse();
     });
 
     it('accepts a start position when presenting', function () {
@@ -390,5 +409,23 @@ describe('VideoPlayer element serialization', function () {
         $props = $el->toArray($registry)['props'];
         expect($props)->not->toHaveKey('headers')
             ->and($props)->not->toHaveKey('pip');
+    });
+
+    it('serializes the pip prop via fluent method and attributes', function () {
+        $registry = new CallbackRegistry;
+
+        $enabled = VideoPlayer::make('https://example.com/video.mp4')->pip();
+        expect($enabled->toArray($registry)['props']['pip'])->toBeTrue();
+
+        $disabled = VideoPlayer::make('https://example.com/video.mp4')->pip(false);
+        expect($disabled->toArray($registry)['props']['pip'])->toBeFalse();
+
+        $fromAttrTrue = VideoPlayer::make('https://example.com/video.mp4');
+        $fromAttrTrue->applyAttributes(['pip' => 'true']);
+        expect($fromAttrTrue->toArray($registry)['props']['pip'])->toBeTrue();
+
+        $fromAttrFalse = VideoPlayer::make('https://example.com/video.mp4');
+        $fromAttrFalse->applyAttributes(['pip' => 'false']);
+        expect($fromAttrFalse->toArray($registry)['props']['pip'])->toBeFalse();
     });
 });

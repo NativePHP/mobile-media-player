@@ -198,6 +198,7 @@ object MediaPlayerFunctions {
      *   - source: string - File path or URL to play
      *   - position: (optional) float - Seconds in to start from (default: 0)
      *   - rate: (optional) float - Playback rate (default: 1.0, clamped 0.25..4.0)
+     *   - pip: (optional) boolean - Allow Picture-in-Picture (default: false)
      *   - headers: (optional) map<string, string> - Custom HTTP request headers
      * Returns:
      *   - success: boolean - True if the player activity was launched
@@ -211,19 +212,22 @@ object MediaPlayerFunctions {
 
             val position = (parameters["position"] as? Number)?.toDouble() ?: 0.0
             val rate = ((parameters["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.25f, 4.0f)
+            val pip = MediaPlayerDataSource.parseBool(parameters["pip"], default = false)
             val headers = MediaPlayerDataSource.parseHeaders(parameters["headers"])
             val headersJson = MediaPlayerDataSource.encodeJsonMap(headers)
 
             Handler(Looper.getMainLooper()).post {
                 try {
-                    // Don't fight the shared player for audio focus.
-                    MediaPlayerManager.stop()
+                    // Don't fight the shared player or an existing presented / PiP player.
                     MediaPlayerManager.attach(activity)
+                    MediaPlayerManager.stop()
+                    MediaPlayerManager.closePresentedPlayer()
 
                     val intent = Intent(activity, FullscreenPlayerActivity::class.java).apply {
                         putExtra(FullscreenPlayerActivity.EXTRA_SOURCE, source)
                         putExtra(FullscreenPlayerActivity.EXTRA_POSITION, position)
                         putExtra(FullscreenPlayerActivity.EXTRA_RATE, rate)
+                        putExtra(FullscreenPlayerActivity.EXTRA_PIP, pip)
                         if (headersJson != null) {
                             putExtra(FullscreenPlayerActivity.EXTRA_HEADERS_JSON, headersJson)
                         }
@@ -235,6 +239,36 @@ object MediaPlayerFunctions {
             }
 
             return mapOf("success" to true)
+        }
+    }
+
+    /**
+     * Enter Picture-in-Picture mode for the active presented player.
+     * Returns:
+     *   - success: boolean
+     */
+    class StartPip(private val activity: FragmentActivity) : BridgeFunction {
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val success = runOnMainSync(timeoutSeconds = 2) {
+                MediaPlayerManager.startPip()
+            } ?: false
+
+            return mapOf("success" to success)
+        }
+    }
+
+    /**
+     * Close the active Picture-in-Picture player if currently in PiP mode.
+     * Returns:
+     *   - success: boolean
+     */
+    class StopPip(private val activity: FragmentActivity) : BridgeFunction {
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val success = runOnMainSync(timeoutSeconds = 2) {
+                MediaPlayerManager.stopPip()
+            } ?: false
+
+            return mapOf("success" to success)
         }
     }
 

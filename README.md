@@ -93,6 +93,9 @@ MediaPlayer::present(storage_path('app/videos/intro.mp4'));
 
 // Start part-way through, e.g. where the viewer left off last time
 MediaPlayer::present($url, ['position' => 312.5]);
+
+// Enable Picture-in-Picture (iOS and Android 8.0+; requires iOS opt-in below)
+MediaPlayer::present($url, ['pip' => true]);
 ```
 
 **Options**
@@ -102,6 +105,7 @@ MediaPlayer::present($url, ['position' => 312.5]);
 | `position` | `float` | `0` | Seconds into the video to start at. Negative values start at the beginning. |
 | `rate` | `float` | `1.0` | Playback speed clamped to `0.25`–`4.0`. |
 | `headers` | `array<string, string>` | `[]` | Custom HTTP headers sent when fetching the source (see [Custom HTTP headers](#custom-http-headers)). |
+| `pip` | `bool` | `false` | Allow Picture-in-Picture on iOS and Android 8.0+ (see [Picture-in-Picture](#picture-in-picture)). |
 
 When the player closes, `PresentedPlayerClosed` fires with where the viewer
 stopped, how long the video is, and whether it played to the end. Together
@@ -129,6 +133,39 @@ public function closed(string $source, float $position, float $duration, bool $f
 
 The event fires once per `present()`.
 
+### Picture-in-Picture
+
+Picture-in-Picture (PiP) is strictly opt-in and defaults to `false`:
+
+- **Full-screen player (iOS & Android 8.0+):** pass `'pip' => true` to `MediaPlayer::present($url, ['pip' => true])`. When `'pip' => false` (the default), backgrounding `present()` on Android pauses playback without closing the activity.
+- **Inline `<video-player>` (iOS only):** add `pip` to `<video-player :src="$url" pip />`. On Android, inline Compose surfaces share `MainActivity` with the rest of the app UI, so Android PiP is scoped to `MediaPlayer::present()`.
+
+#### iOS opt-in setup
+
+iOS requires the `audio` background mode for Picture-in-Picture. This plugin intentionally does **not** force `UIBackgroundModes` in `nativephp.json`, so apps that do not use PiP avoid App Store Guideline 2.5.4 rejections. To enable PiP on iOS, opt in through your app's `config/nativephp.php`:
+
+```php
+// config/nativephp.php
+'permissions' => [
+    'UIBackgroundModes' => ['audio'],
+],
+```
+
+At runtime on iOS, PiP is only enabled when `Info.plist` includes `audio` in `UIBackgroundModes`. Two side effects to note:
+
+1. Enabling `UIBackgroundModes: ['audio']` also lets headless `MediaPlayer::play()` continue playing audio when the app moves to the background.
+2. Removing a merged `UIBackgroundModes` entry later requires a clean `php artisan native:install ios` rebuild.
+
+#### Controlling PiP from PHP
+
+```php
+MediaPlayer::startPip();
+MediaPlayer::stopPip();
+```
+
+- `startPip()` enters PiP programmatically on Android `present()` (`'pip' => true`) and on iOS bare `<video-player :controls="false" pip />` surfaces. On iOS `AVPlayerViewController` (`present()` and `controls=true` `<video-player>`), PiP starts via Apple's native PiP button or by swiping home.
+- `stopPip()` stops active PiP: on an iOS inline `<video-player>` it exits PiP back inline; on a presented full-screen player (`MediaPlayer::present()`) on **both** iOS and Android it closes the PiP player and fires `PresentedPlayerClosed` with the viewer's position.
+
 ### Inline video in native views
 
 ```blade
@@ -148,6 +185,7 @@ Attributes:
 | `poster`   | —       | Image (URL or path) shown until the player has a frame to draw, fitted like the video |
 | `rate`     | —       | Optional playback speed clamped to `0.25`–`4.0` |
 | `headers`  | —       | Array (PHP) or JSON object string of custom HTTP request headers (see [Custom HTTP headers](#custom-http-headers)) |
+| `pip`      | `false` | **iOS only:** enable Picture-in-Picture (see [Picture-in-Picture](#picture-in-picture)). Android inline Compose surfaces share `MainActivity`, so Android PiP is scoped to `MediaPlayer::present()` |
 
 Sizing follows the element's layout props (`width`/`height`/`aspect` classes), like `Image`.
 
@@ -319,6 +357,8 @@ it('pauses, seeks, and stops', function () {
 - `assertPaused()` — assert playback was paused.
 - `assertStopped()` — assert playback was stopped and the player released.
 - `assertSeeked(?float $to = null)` — assert a seek happened, or to exactly `$to` seconds when given.
+- `assertPipStarted()` — assert `MediaPlayer::startPip()` was called.
+- `assertPipStopped()` — assert `MediaPlayer::stopPip()` was called.
 - `assertNothingPlayed()` — assert no playback was started.
 
 The helpers are available on `Native::fakeBridge()` and chain directly off `Native::test(...)`. They register automatically while running tests (requires a core with a macroable FakeBridge; on older cores they simply don't register).

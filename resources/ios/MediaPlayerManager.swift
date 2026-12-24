@@ -1,5 +1,7 @@
 import AVFoundation
+import AVKit
 import Foundation
+import UIKit
 
 /// MediaPlayerManager owns the shared AVPlayer used by the headless
 /// `MediaPlayer.*` bridge functions and by the `video_player` element
@@ -11,8 +13,16 @@ import Foundation
 /// Fires "NativePHP\MediaPlayer\Events\PlaybackEnded" / "...\PlaybackError"
 /// through `LaravelBridge.shared.send` — the same event-dispatch mechanism
 /// the microphone plugin uses for MicrophoneRecorded.
-final class MediaPlayerManager: NSObject {
+final class MediaPlayerManager: NSObject, AVPictureInPictureControllerDelegate {
     static let shared = MediaPlayerManager()
+
+    /// True only when the host app has opted into `UIBackgroundModes: ["audio"]`
+    /// in Info.plist AND Picture-in-Picture is supported on this device.
+    static var supportsBackgroundAudioPip: Bool {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
+        return (modes?.contains("audio") == true)
+            && AVPictureInPictureController.isPictureInPictureSupported()
+    }
 
     /// Posted on the main thread whenever the shared slot changes hands —
     /// adopted, released, stopped, replaced. Surfaces reassess on it, so
@@ -26,6 +36,7 @@ final class MediaPlayerManager: NSObject {
 
     private var sourceKey: String?
     private var shouldLoop = false
+    private var pipEnabled = false
     /// How fast playback goes, 1.0 being normal speed. Kept across `play()`
     /// calls until changed.
     private var rate: Float = 1
@@ -41,8 +52,30 @@ final class MediaPlayerManager: NSObject {
     private var failObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
 
+    // Picture-in-Picture tracking across presented and inline surfaces.
+    weak var presentedController: PresentedPlayerViewController?
+    private var activePipPresentedController: PresentedPlayerViewController?
+    private weak var registeredPipController: AVPictureInPictureController?
+    private var retainedPipController: AVPictureInPictureController?
+    private weak var pipActivePlayer: AVPlayer?
+    private let inlinePipPlayers = NSHashTable<AVPlayer>.weakObjects()
+    private weak var inlinePipViewController: AVPlayerViewController?
+    private var inlinePipDelegate: AVPlayerViewControllerDelegate?
+    private var inlinePipShouldRemainAllowed = false
+    /// Adopted surface whose autoplay yielded to a playing presented PiP.
+    private weak var heldForPresentedPip: AVPlayer?
+    private let orphanedPipPlayers = NSHashTable<AVPlayer>.weakObjects()
+    private let pipRestoringPlayers = NSHashTable<AVPlayer>.weakObjects()
+
     private override init() {
         super.init()
+        // PiP closed from the Home Screen cannot resume the held surface
+        // while the app is in the background; do it when the viewer returns.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.resumeHeldForPresentedPipIfActive()
+        }
     }
 
     // MARK: - Playback control
@@ -60,6 +93,8 @@ final class MediaPlayerManager: NSObject {
         position: Double = 0,
         headers: [String: String] = [:]
     ) -> Bool {
+        closePresentedIfNeeded()
+
         guard let player = preparePlayer(
             source: source,
             loop: loop,
@@ -170,14 +205,32 @@ final class MediaPlayerManager: NSObject {
         loop: Bool,
         autoplay: Bool,
         rate: Float? = nil,
-        headers: [String: String] = [:]
+        pip: Bool = false,
+        headers: [String: String] = [:],
+        pipController: AVPictureInPictureController? = nil
     ) {
         let key = Self.makeSourceKey(source: source, headers: headers)
+        let effectivePip = pip && Self.supportsBackgroundAudioPip
+        clearPipSurfaceGone(for: player)
+        let yieldsToPip = autoplay && mustYieldToPresentedPip(player)
+        let autoplay = autoplay && !yieldsToPip
+        defer {
+            if yieldsToPip { heldForPresentedPip = player }
+        }
 
         if self.player === player {
             self.source = source
             self.sourceKey = key
             shouldLoop = loop
+            pipEnabled = effectivePip
+            if effectivePip, let pipController {
+                registerPipController(pipController)
+            } else if !effectivePip, let reg = registeredPipController, reg.playerLayer.player === player {
+                reg.canStartPictureInPictureAutomaticallyFromInline = false
+                if !reg.isPictureInPictureActive {
+                    registeredPipController = nil
+                }
+            }
             if autoplay, state != "playing" {
                 player.play()
                 if self.rate != 1 {
@@ -195,8 +248,13 @@ final class MediaPlayerManager: NSObject {
         self.source = source
         self.sourceKey = key
         self.shouldLoop = loop
+        self.pipEnabled = effectivePip
         self.ownsPlayer = false
         self.stoppedByFacade = false
+
+        if effectivePip, let pipController {
+            registerPipController(pipController)
+        }
 
         if let rate, rate > 0 {
             self.rate = Self.clamped(rate)
@@ -244,7 +302,26 @@ final class MediaPlayerManager: NSObject {
         notifySlotChanged()
     }
 
+    /// A surface that merely became visible (PiP dismissing the full-screen
+    /// player reveals the page behind it) must not silence the PiP the
+    /// viewer just asked for. An explicit `resume()` still takes over.
+    private func mustYieldToPresentedPip(_ player: AVPlayer) -> Bool {
+        guard !player.isMuted, let pip = activePipPresentedController?.player else { return false }
+        return pip.timeControlStatus != .paused
+    }
+
+    /// Start an autoplay that was held for the layer's first frame.
+    func startHeldAutoplay(player: AVPlayer) {
+        guard isAdopted(player) else { return }
+        if mustYieldToPresentedPip(player) {
+            heldForPresentedPip = player
+            return
+        }
+        resume()
+    }
+
     func pause() {
+        heldForPresentedPip = nil
         guard let player = player, state == "playing" else { return }
         player.pause()
         state = "paused"
@@ -252,6 +329,10 @@ final class MediaPlayerManager: NSObject {
 
     func resume() {
         guard let player = player else { return }
+        heldForPresentedPip = nil
+        if !player.isMuted {
+            activePipPresentedController?.player?.pause()
+        }
         if state == "ended" {
             player.seek(to: .zero)
         }
@@ -264,10 +345,285 @@ final class MediaPlayerManager: NSObject {
     }
 
     func stop() {
+        if let currentPlayer = player {
+            if let controller = retainedPipController,
+               controller.isPictureInPictureActive,
+               (controller.playerLayer.player === currentPlayer || pipActivePlayer === currentPlayer) {
+                controller.stopPictureInPicture()
+            } else if let controller = registeredPipController,
+                      controller.isPictureInPictureActive,
+                      controller.playerLayer.player === currentPlayer {
+                controller.stopPictureInPicture()
+            } else if let inlineVC = inlinePipViewController,
+                      inlineVC.player === currentPlayer {
+                inlineVC.allowsPictureInPicturePlayback = false
+            }
+        }
         teardown()
         state = "idle"
         stoppedByFacade = true
         notifySlotChanged()
+    }
+
+    // MARK: - Picture-in-Picture
+
+    func registerPresentedController(_ controller: PresentedPlayerViewController) {
+        presentedController = controller
+    }
+
+    func unregisterPresentedController(_ controller: PresentedPlayerViewController) {
+        if presentedController === controller {
+            presentedController = nil
+        }
+        if activePipPresentedController === controller {
+            activePipPresentedController = nil
+            resumeHeldForPresentedPipIfActive()
+        }
+    }
+
+    func setPresentedControllerInPip(_ controller: PresentedPlayerViewController, active: Bool) {
+        if active {
+            activePipPresentedController = controller
+            presentedController = controller
+        } else if activePipPresentedController === controller {
+            activePipPresentedController = nil
+            resumeHeldForPresentedPipIfActive()
+        }
+    }
+
+    private func resumeHeldForPresentedPipIfActive() {
+        if activePipPresentedController == nil,
+           let held = heldForPresentedPip, isAdopted(held),
+           UIApplication.shared.applicationState == .active {
+            resume()
+        }
+    }
+
+    func closePresentedIfNeeded(completion: (() -> Void)? = nil) {
+        let pipController = activePipPresentedController
+        let modalController = presentedController
+
+        if let pipController, let modalController, pipController !== modalController {
+            pipController.closeAndDismiss {
+                modalController.closeAndDismiss(completion: completion)
+            }
+            return
+        }
+
+        guard let existing = pipController ?? modalController else {
+            completion?()
+            return
+        }
+        existing.closeAndDismiss(completion: completion)
+    }
+
+    func registerPipController(_ controller: AVPictureInPictureController) {
+        guard Self.supportsBackgroundAudioPip,
+              let player = controller.playerLayer.player,
+              isAdopted(player) else {
+            return
+        }
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = pipEnabled
+        registeredPipController = controller
+    }
+
+    func unregisterPipController(_ controller: AVPictureInPictureController) {
+        if registeredPipController === controller && !controller.isPictureInPictureActive {
+            registeredPipController = nil
+        }
+    }
+
+    func markPipSurfaceGone(for player: AVPlayer) {
+        orphanedPipPlayers.add(player)
+    }
+
+    func clearPipSurfaceGone(for player: AVPlayer) {
+        orphanedPipPlayers.remove(player)
+    }
+
+    func setInlinePipAllowed(_ allowed: Bool, for controller: AVPlayerViewController) {
+        if inlinePipViewController === controller {
+            inlinePipShouldRemainAllowed = allowed
+        }
+    }
+
+    func setInlinePipActive(_ active: Bool, for controller: AVPlayerViewController) {
+        if active {
+            inlinePipViewController = controller
+            inlinePipDelegate = controller.delegate
+            inlinePipShouldRemainAllowed = controller.allowsPictureInPicturePlayback
+        } else if inlinePipViewController === controller {
+            let restoreAllow = inlinePipShouldRemainAllowed && Self.supportsBackgroundAudioPip
+            inlinePipViewController = nil
+            inlinePipDelegate = nil
+            inlinePipShouldRemainAllowed = false
+            controller.allowsPictureInPicturePlayback = restoreAllow
+        }
+        guard let player = controller.player else { return }
+        if active {
+            inlinePipPlayers.add(player)
+            pipRestoringPlayers.remove(player)
+        } else {
+            inlinePipPlayers.remove(player)
+            let wasRestored = pipRestoringPlayers.contains(player)
+            pipRestoringPlayers.remove(player)
+            let wasOrphaned = orphanedPipPlayers.contains(player)
+            orphanedPipPlayers.remove(player)
+            if wasOrphaned && !wasRestored {
+                releaseOrphanedPipPlayer(player)
+            }
+            notifySlotChanged()
+        }
+    }
+
+    func handleInlinePipRestore(for player: AVPlayer?, completionHandler: @escaping (Bool) -> Void) {
+        guard let player else {
+            completionHandler(false)
+            return
+        }
+        if orphanedPipPlayers.contains(player) {
+            completionHandler(false)
+            return
+        }
+        pipRestoringPlayers.add(player)
+        completionHandler(true)
+    }
+
+    private func releaseOrphanedPipPlayer(_ orphanedPlayer: AVPlayer) {
+        orphanedPlayer.pause()
+        if isAdopted(orphanedPlayer) {
+            teardown()
+            state = "idle"
+        }
+    }
+
+    func isPipActive(for player: AVPlayer) -> Bool {
+        if pipActivePlayer === player { return true }
+        if inlinePipPlayers.contains(player) { return true }
+        if let active = retainedPipController, active.isPictureInPictureActive, active.playerLayer.player === player {
+            return true
+        }
+        if let reg = registeredPipController, reg.isPictureInPictureActive, reg.playerLayer.player === player {
+            return true
+        }
+        if let presented = activePipPresentedController, presented.isInPip, presented.player === player {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func startPip() -> Bool {
+        guard Self.supportsBackgroundAudioPip else {
+            return false
+        }
+        if let controller = retainedPipController ?? registeredPipController {
+            if controller.isPictureInPictureActive {
+                return true
+            }
+            if controller.isPictureInPicturePossible {
+                controller.startPictureInPicture()
+                return true
+            }
+        }
+        if let presented = activePipPresentedController ?? presentedController, presented.isInPip {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func stopPip() -> Bool {
+        var stopped = false
+        if let controller = retainedPipController ?? registeredPipController,
+           controller.isPictureInPictureActive {
+            controller.stopPictureInPicture()
+            stopped = true
+        }
+        if let controller = inlinePipViewController {
+            controller.allowsPictureInPicturePlayback = false
+            stopped = true
+        }
+        if let presented = activePipPresentedController ?? presentedController,
+           presented.isInPip {
+            presented.closeFromPip()
+            stopped = true
+        }
+        return stopped
+    }
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        retainedPipController = pictureInPictureController
+        pipActivePlayer = pictureInPictureController.playerLayer.player
+        if let player = pipActivePlayer {
+            pipRestoringPlayers.remove(player)
+        }
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        retainedPipController = pictureInPictureController
+        pipActivePlayer = pictureInPictureController.playerLayer.player
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        print("🎬 MediaPlayer: PiP failed to start: \(error.localizedDescription)")
+        let failedPlayer = pictureInPictureController.playerLayer.player ?? pipActivePlayer
+        if retainedPipController === pictureInPictureController {
+            retainedPipController = nil
+            pipActivePlayer = nil
+        }
+        if let failedPlayer {
+            pipRestoringPlayers.remove(failedPlayer)
+            if orphanedPipPlayers.contains(failedPlayer) {
+                orphanedPipPlayers.remove(failedPlayer)
+                releaseOrphanedPipPlayer(failedPlayer)
+                if registeredPipController === pictureInPictureController {
+                    registeredPipController = nil
+                }
+                notifySlotChanged()
+            }
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        let stoppedPlayer = pictureInPictureController.playerLayer.player ?? pipActivePlayer
+        if retainedPipController === pictureInPictureController {
+            retainedPipController = nil
+            pipActivePlayer = nil
+        }
+        if let stoppedPlayer {
+            let wasRestored = pipRestoringPlayers.contains(stoppedPlayer)
+            pipRestoringPlayers.remove(stoppedPlayer)
+            let wasOrphaned = orphanedPipPlayers.contains(stoppedPlayer)
+            orphanedPipPlayers.remove(stoppedPlayer)
+            if wasOrphaned && !wasRestored {
+                releaseOrphanedPipPlayer(stoppedPlayer)
+                if registeredPipController === pictureInPictureController {
+                    registeredPipController = nil
+                }
+            }
+        }
+        notifySlotChanged()
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let player = pictureInPictureController.playerLayer.player ?? pipActivePlayer else {
+            completionHandler(false)
+            return
+        }
+        if orphanedPipPlayers.contains(player) {
+            completionHandler(false)
+            return
+        }
+        pipRestoringPlayers.add(player)
+        completionHandler(true)
     }
 
     func seek(to seconds: Double) {
@@ -687,6 +1043,12 @@ final class MediaPlayerManager: NSObject {
         statusObservation?.invalidate()
         statusObservation = nil
 
+        if let reg = registeredPipController, !reg.isPictureInPictureActive {
+            reg.canStartPictureInPictureAutomaticallyFromInline = false
+            registeredPipController = nil
+        }
+
+        heldForPresentedPip = nil
         player?.pause()
         if ownsPlayer {
             player?.replaceCurrentItem(with: nil)
@@ -695,6 +1057,7 @@ final class MediaPlayerManager: NSObject {
         source = nil
         sourceKey = nil
         shouldLoop = false
+        pipEnabled = false
         ownsPlayer = true
     }
 }
