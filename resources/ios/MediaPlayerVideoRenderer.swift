@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import SwiftUI
+import UIKit
 
 /// Renderer for the `video_player` element type. Registered by the generated
 /// `PluginRendererRegistration` via `SwiftUIRendererRegistry.shared.register`
@@ -41,6 +42,10 @@ struct MediaPlayerVideoRenderer: View {
         // 1 contain (default), 2 cover, 3 fill — the Image `fit` contract.
         let fit = p.getInt("fit", default: 1)
         let poster = p.getString("poster")
+        let rate = p.getFloat("rate", default: 0)
+        let pip = p.getBool("pip", default: false)
+        let effectivePip = pip && MediaPlayerManager.supportsBackgroundAudioPip
+        let headersJson = p.getString("headers")
 
         ZStack {
             Color.black
@@ -48,53 +53,189 @@ struct MediaPlayerVideoRenderer: View {
             // Poster permanently underneath. The layer above is transparent
             // until it holds a frame (and again whenever it is detached), so
             // the still shows instead of black without any swap logic.
-            if !poster.isEmpty, let url = MediaPlayerManager.resolveURL(poster) {
-                AsyncImage(url: url) { image in
-                    image.resizable().aspectRatio(contentMode: fit == 2 || fit == 3 ? .fill : .fit)
-                } placeholder: {
-                    Color.black
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .accessibilityHidden(true)
+            if !poster.isEmpty {
+                MediaPlayerPosterView(poster: poster, source: src, headersJson: headersJson, fit: fit)
             }
 
             if let player = model.player {
                 if controls {
-                    // AVKit's VideoPlayer measures nothing, so a transparent,
-                    // touch-transparent probe the same size reports visibility
-                    // for it — otherwise the surface is never adopted and
-                    // autoplay, looping, events and the facade all go dead.
-                    VideoPlayer(player: player)
-                        .overlay(
-                            MediaPlayerVisibilityProbe(onVisibleFraction: { fraction in model.setVisibleFraction(fraction) })
-                                .allowsHitTesting(false)
-                        )
+                    // AVKit's AVPlayerViewController measures nothing, so a
+                    // transparent, touch-transparent probe the same size
+                    // reports visibility for it — otherwise the surface is
+                    // never adopted and autoplay, looping, events and the
+                    // facade all go dead.
+                    MediaPlayerInlineControlsSurface(
+                        player: player,
+                        gravity: Self.gravity(for: fit),
+                        pip: effectivePip
+                    )
+                    .overlay(
+                        MediaPlayerVisibilityProbe(onVisibleFraction: { fraction in model.setVisibleFraction(fraction) })
+                            .allowsHitTesting(false)
+                    )
                 } else {
                     // Bare surface — no transport chrome. Developers overlay
                     // their own Element UI and drive playback via the facade.
                     // The layer only gets the player while the surface is at
-                    // least partly on screen. A player buffers fine without
-                    // a layer; attaching one creates a video pipeline, and
-                    // doing that for an off-screen neighbour blanks the page
-                    // the user is watching for a frame.
+                    // least partly on screen (or actively in PiP). A player
+                    // buffers fine without a layer; attaching one creates a
+                    // video pipeline, and doing that for an off-screen
+                    // neighbour blanks the page the user is watching for a frame.
                     MediaPlayerBareSurface(
                         player: model.attached ? player : nil,
                         gravity: Self.gravity(for: fit),
+                        pip: effectivePip,
                         onReadyForDisplay: { ready in model.layerReady(ready) },
-                        onVisibleFraction: { fraction in model.setVisibleFraction(fraction) }
+                        onVisibleFraction: { fraction in model.setVisibleFraction(fraction) },
+                        onPipControllerChange: { controller in model.setPipController(controller) }
                     )
                 }
             }
         }
-        .task(id: "\(src)|\(autoplay)|\(loop)|\(muted)|\(controls)|\(poster.isEmpty)") {
+        .task(id: "\(src)|\(autoplay)|\(loop)|\(muted)|\(controls)|\(poster.isEmpty)|\(rate)|\(pip)|\(headersJson)") {
             // Gate the first play() on the layer holding a frame only when
-            // there is a poster to reveal from; AVKit's VideoPlayer never
+            // there is a poster to reveal from; AVKit's player controller never
             // reports readiness, so it is never gated.
-            model.sync(src: src, autoplay: autoplay, loop: loop, muted: muted, gated: !controls && !poster.isEmpty)
+            model.sync(
+                src: src,
+                autoplay: autoplay,
+                loop: loop,
+                muted: muted,
+                gated: !controls && !poster.isEmpty,
+                rate: rate,
+                pip: effectivePip,
+                headersJson: headersJson
+            )
         }
         .onDisappear {
             model.surfaceGone()
+        }
+    }
+}
+
+/// Loads and displays the poster image behind a video surface. Uses
+/// `URLSession` with custom HTTP headers for remote URLs so protected
+/// poster endpoints authenticate with the same headers as the video source,
+/// while scoping sensitive headers to the source origin across redirects.
+private struct MediaPlayerPosterView: View {
+    let poster: String
+    let source: String
+    let headersJson: String
+    let fit: Int
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                if fit == 3 {
+                    Image(uiImage: image)
+                        .resizable()
+                } else {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: fit == 2 ? .fill : .fit)
+                }
+            } else {
+                Color.black
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .accessibilityHidden(true)
+        .task(id: "\(poster)|\(headersJson)|\(source)") {
+            image = nil
+            guard let posterURL = MediaPlayerManager.resolveURL(poster) else { return }
+
+            if posterURL.isFileURL {
+                let path = posterURL.path
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    UIImage(contentsOfFile: path)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = loaded
+                return
+            }
+
+            let scheme = posterURL.scheme?.lowercased()
+            guard scheme == "http" || scheme == "https" else { return }
+
+            let headers = MediaPlayerManager.parseHeaders(headersJson)
+            let sourceURL = MediaPlayerManager.resolveURL(source)
+            var request = URLRequest(url: posterURL)
+            request.httpShouldHandleCookies = false
+            PosterRedirectDelegate.applyHeaders(headers, from: sourceURL, to: posterURL, on: &request)
+
+            let delegate = PosterRedirectDelegate(sourceURL: sourceURL, headers: headers)
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
+                guard !Task.isCancelled else { return }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    return
+                }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    UIImage(data: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = decoded
+            } catch {
+                // Ignore cancellation and transient network errors; black placeholder remains.
+            }
+        }
+    }
+}
+
+/// Filters sensitive headers on every HTTP redirect hop when loading a poster.
+private final class PosterRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    private let sourceURL: URL?
+    private let headers: [String: String]
+
+    init(sourceURL: URL?, headers: [String: String]) {
+        self.sourceURL = sourceURL
+        self.headers = headers
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        redirected.httpShouldHandleCookies = false
+        Self.applyHeaders(headers, from: sourceURL, to: redirected.url, on: &redirected)
+        completionHandler(redirected)
+    }
+
+    static func applyHeaders(
+        _ headers: [String: String],
+        from sourceURL: URL?,
+        to targetURL: URL?,
+        on request: inout URLRequest
+    ) {
+        if let existing = request.allHTTPHeaderFields {
+            for key in existing.keys where MediaPlayerManager.isSensitiveHeader(key) {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+        request.setValue(nil, forHTTPHeaderField: "Cookie")
+        request.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+
+        let allowSensitive: Bool
+        if let targetURL {
+            allowSensitive = MediaPlayerManager.shouldSendSensitiveHeaders(from: sourceURL, to: targetURL)
+        } else {
+            allowSensitive = false
+        }
+
+        for (key, value) in headers {
+            if MediaPlayerManager.isSensitiveHeader(key) && !allowSensitive {
+                continue
+            }
+            request.setValue(value, forHTTPHeaderField: key)
         }
     }
 }
@@ -117,8 +258,14 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
     @Published var attached = false
 
     private var configuredSource: String = ""
+    private var configuredKey: String = ""
+    private var configuredHeaders: [String: String] = [:]
+    private var configuredRate: Float = 0
     private var autoplay = false
     private var loop = false
+    private var rate: Float = 0
+    private var pip = false
+    private weak var pipController: AVPictureInPictureController?
     /// Fraction of the surface inside its scroll viewport. Unknown until
     /// the first layout — nothing plays before it is measured.
     private var visibleFraction: Double?
@@ -153,31 +300,86 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
         }
     }
 
-    func sync(src: String, autoplay: Bool, loop: Bool, muted: Bool, gated: Bool) {
+    func sync(
+        src: String,
+        autoplay: Bool,
+        loop: Bool,
+        muted: Bool,
+        gated: Bool,
+        rate: Float = 0,
+        pip: Bool = false,
+        headersJson: String = ""
+    ) {
         guard !src.isEmpty else { return }
 
         self.autoplay = autoplay
         self.loop = loop
         self.gated = gated
+        self.rate = rate
+        self.pip = pip && MediaPlayerManager.supportsBackgroundAudioPip
 
-        if player == nil || src != configuredSource {
+        let headers = MediaPlayerManager.parseHeaders(headersJson)
+        let key = MediaPlayerManager.makeSourceKey(source: src, headers: headers)
+        if player == nil || key != configuredKey {
             if let old = player {
+                if let controller = pipController, controller.isPictureInPictureActive {
+                    MediaPlayerManager.shared.endPip(controller)
+                }
                 MediaPlayerManager.shared.release(player: old)
             }
             configuredSource = src
+            configuredKey = key
+            configuredHeaders = headers
             playing = false
             playWhenReady = false
             readyFallback?.cancel()
-            player = makePlayer(src: src)
+
+            player = makePlayer(src: src, headers: headers)
+        } else {
+            configuredHeaders = headers
         }
 
         player?.isMuted = muted
+        if rate != configuredRate {
+            if rate > 0 {
+                let clamped = MediaPlayerManager.clamped(rate)
+                player?.defaultRate = clamped
+                if let player, MediaPlayerManager.shared.isAdopted(player) {
+                    MediaPlayerManager.shared.setRate(clamped)
+                }
+            } else if configuredRate > 0 {
+                player?.defaultRate = 1.0
+                if let player, MediaPlayerManager.shared.isAdopted(player) {
+                    MediaPlayerManager.shared.setRate(1.0)
+                }
+            }
+            configuredRate = rate
+        }
         apply()
+    }
+
+    func setPipController(_ controller: AVPictureInPictureController?) {
+        pipController = controller
+        if pip, let controller, let player, MediaPlayerManager.shared.isAdopted(player) {
+            MediaPlayerManager.shared.registerPipController(controller)
+        }
     }
 
     func setVisibleFraction(_ fraction: Double) {
         let was = visibleFraction
         visibleFraction = fraction
+
+        if fraction > 0, let player {
+            MediaPlayerManager.shared.clearPipSurfaceGone(for: player)
+        }
+
+        if let player, MediaPlayerManager.shared.isPipActive(for: player) {
+            if !attached {
+                attached = true
+            }
+            return
+        }
+
         let onScreen = fraction >= Self.attachAt
         if attached != onScreen {
             attached = onScreen
@@ -206,8 +408,15 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
             readyFallback?.cancel()
         }
 
+        let pipActive = MediaPlayerManager.shared.isPipActive(for: player)
+        let onScreen = fraction >= Self.attachAt || pipActive
+        if attached != onScreen {
+            attached = onScreen
+        }
+
+        let shouldRelease = playing && fraction < Self.pauseBelow && !pipActive
         let reclaim = !playing && fraction >= Self.playAt && MediaPlayerManager.shared.isReclaimable
-        if transition || reclaim {
+        if transition || reclaim || shouldRelease {
             apply()
         }
     }
@@ -233,7 +442,7 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
 
     private func startHeldPlayback() {
         guard let player, playing, MediaPlayerManager.shared.isAdopted(player) else { return }
-        MediaPlayerManager.shared.resume()
+        MediaPlayerManager.shared.startHeldAutoplay(player: player)
     }
 
     /// Half or more on screen → adopt (the facade drives this surface) and
@@ -253,7 +462,16 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
                 // don't starve it on a slow connection.
                 player.currentItem?.preferredForwardBufferDuration = 0
                 let holdPlay = autoplay && gated && !layerLive
-                MediaPlayerManager.shared.adopt(player: player, source: configuredSource, loop: loop, autoplay: autoplay && !holdPlay)
+                MediaPlayerManager.shared.adopt(
+                    player: player,
+                    source: configuredSource,
+                    loop: loop,
+                    autoplay: autoplay && !holdPlay,
+                    rate: rate > 0 ? rate : nil,
+                    pip: pip,
+                    headers: configuredHeaders,
+                    pipController: pip ? pipController : nil
+                )
                 if holdPlay {
                     playWhenReady = true
                     // A layer that never reports (failed decode, audio-only)
@@ -267,8 +485,22 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
                     readyFallback = fallback
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: fallback)
                 }
+            } else if MediaPlayerManager.shared.isAdopted(player) {
+                MediaPlayerManager.shared.adopt(
+                    player: player,
+                    source: configuredSource,
+                    loop: loop,
+                    autoplay: false,
+                    rate: rate > 0 ? rate : nil,
+                    pip: pip,
+                    headers: configuredHeaders,
+                    pipController: pip ? pipController : nil
+                )
             }
         } else if fraction < Self.pauseBelow {
+            if MediaPlayerManager.shared.isPipActive(for: player) {
+                return
+            }
             if playing {
                 playing = false
                 playWhenReady = false
@@ -282,10 +514,14 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
         }
     }
 
-    private func makePlayer(src: String) -> AVPlayer? {
-        guard let url = MediaPlayerManager.resolveURL(src) else { return nil }
+    private func makePlayer(src: String, headers: [String: String]) -> AVPlayer? {
+        guard let item = MediaPlayerManager.makePlayerItem(
+            source: src,
+            headers: headers
+        ) else {
+            return nil
+        }
 
-        let item = AVPlayerItem(url: url)
         // A short lead: enough to start instantly when the surface scrolls
         // in, small enough that four buffering neighbours don't starve the
         // page being watched. Lifted to "as much as you like" on adoption.
@@ -293,11 +529,22 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
 
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
+        if rate > 0 {
+            player.defaultRate = MediaPlayerManager.clamped(rate)
+        }
         return player
     }
 
     func surfaceGone() {
         guard let player else { return }
+        if MediaPlayerManager.shared.isPipActive(for: player) {
+            playing = false
+            playWhenReady = false
+            readyFallback?.cancel()
+            visibleFraction = nil
+            MediaPlayerManager.shared.markPipSurfaceGone(for: player)
+            return
+        }
         playing = false
         playWhenReady = false
         readyFallback?.cancel()
@@ -308,6 +555,79 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
     }
 }
 
+/// Inline AVPlayerViewController-backed surface for `controls=true`. Exposes
+/// system transport controls, respects `fit` video gravity, and supports
+/// Picture-in-Picture when `pip=true` and the host app opted into background
+/// audio.
+private struct MediaPlayerInlineControlsSurface: UIViewControllerRepresentable {
+    let player: AVPlayer
+    let gravity: AVLayerVideoGravity
+    let pip: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        let effectivePip = pip && MediaPlayerManager.supportsBackgroundAudioPip
+        controller.showsPlaybackControls = true
+        controller.player = player
+        controller.videoGravity = gravity
+        controller.allowsPictureInPicturePlayback = effectivePip
+        controller.canStartPictureInPictureAutomaticallyFromInline = effectivePip
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        let effectivePip = pip && MediaPlayerManager.supportsBackgroundAudioPip
+        MediaPlayerManager.shared.setInlinePipAllowed(effectivePip, for: uiViewController)
+        if uiViewController.player !== player {
+            uiViewController.player = player
+        }
+        if uiViewController.videoGravity != gravity {
+            uiViewController.videoGravity = gravity
+        }
+        if !uiViewController.showsPlaybackControls {
+            uiViewController.showsPlaybackControls = true
+        }
+        if uiViewController.allowsPictureInPicturePlayback != effectivePip {
+            uiViewController.allowsPictureInPicturePlayback = effectivePip
+        }
+        if uiViewController.canStartPictureInPictureAutomaticallyFromInline != effectivePip {
+            uiViewController.canStartPictureInPictureAutomaticallyFromInline = effectivePip
+        }
+    }
+
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            MediaPlayerManager.shared.setInlinePipActive(true, for: playerViewController)
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            MediaPlayerManager.shared.setInlinePipActive(false, for: playerViewController)
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            MediaPlayerManager.shared.setInlinePipActive(false, for: playerViewController)
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            MediaPlayerManager.shared.handleInlinePipRestore(
+                for: playerViewController.player,
+                completionHandler: completionHandler
+            )
+        }
+    }
+}
+
 /// Bare AVPlayerLayer-backed surface for `controls=false`. Using the layer
 /// directly (rather than AVKit's VideoPlayer with hidden chrome) guarantees
 /// no system controls, gestures, or status overlays intercept touches meant
@@ -315,8 +635,10 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
 private struct MediaPlayerBareSurface: UIViewRepresentable {
     let player: AVPlayer?
     let gravity: AVLayerVideoGravity
+    let pip: Bool
     var onReadyForDisplay: ((Bool) -> Void)? = nil
     var onVisibleFraction: ((Double) -> Void)? = nil
+    var onPipControllerChange: ((AVPictureInPictureController?) -> Void)? = nil
 
     func makeUIView(context: Context) -> MediaPlayerLayerView {
         let view = MediaPlayerLayerView()
@@ -327,11 +649,13 @@ private struct MediaPlayerBareSurface: UIViewRepresentable {
         view.clipsToBounds = true
         view.onReadyForDisplay = onReadyForDisplay
         view.onVisibleFraction = onVisibleFraction
+        view.onPipControllerChange = onPipControllerChange
+        view.configurePip(enabled: pip)
         return view
     }
 
     func updateUIView(_ uiView: MediaPlayerLayerView, context: Context) {
-        if uiView.playerLayer.player !== player {
+        if !uiView.isPipActive && uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
         if uiView.playerLayer.videoGravity != gravity {
@@ -339,6 +663,8 @@ private struct MediaPlayerBareSurface: UIViewRepresentable {
         }
         uiView.onReadyForDisplay = onReadyForDisplay
         uiView.onVisibleFraction = onVisibleFraction
+        uiView.onPipControllerChange = onPipControllerChange
+        uiView.configurePip(enabled: pip)
     }
 }
 
@@ -439,15 +765,29 @@ class MediaPlayerVisibilityView: UIView {
 /// UIView whose backing layer is an AVPlayerLayer, so the video always
 /// tracks the view's bounds without manual layout. Reports the layer's
 /// `isReadyForDisplay` so a poster can be dropped exactly when the first
-/// frame is drawable, and inherits the visibility measurement.
+/// frame is drawable, manages an optional `AVPictureInPictureController`
+/// when `pip` is enabled, and inherits the visibility measurement.
 final class MediaPlayerLayerView: MediaPlayerVisibilityView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 
     var onReadyForDisplay: ((Bool) -> Void)?
+    var onPipControllerChange: ((AVPictureInPictureController?) -> Void)?
+
+    var isPipActive: Bool {
+        if let pipController, pipController.isPictureInPictureActive {
+            return true
+        }
+        if let player = playerLayer.player {
+            return MediaPlayerManager.shared.isPipActive(for: player)
+        }
+        return false
+    }
 
     private var readyObservation: NSKeyValueObservation?
+    private var pipController: AVPictureInPictureController?
+    private var pipEnabled = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -459,5 +799,53 @@ final class MediaPlayerLayerView: MediaPlayerVisibilityView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func configurePip(enabled: Bool) {
+        let effectiveEnabled = enabled && MediaPlayerManager.supportsBackgroundAudioPip
+        let enabledChanged = pipEnabled != effectiveEnabled
+        pipEnabled = effectiveEnabled
+
+        guard effectiveEnabled, let player = playerLayer.player else {
+            if let existing = pipController, !existing.isPictureInPictureActive {
+                existing.canStartPictureInPictureAutomaticallyFromInline = false
+                MediaPlayerManager.shared.unregisterPipController(existing)
+                pipController = nil
+                onPipControllerChange?(nil)
+            }
+            return
+        }
+
+        let isAdopted = MediaPlayerManager.shared.isAdopted(player)
+
+        if let existing = pipController {
+            if existing.canStartPictureInPictureAutomaticallyFromInline != isAdopted {
+                existing.canStartPictureInPictureAutomaticallyFromInline = isAdopted
+            }
+            if enabledChanged {
+                onPipControllerChange?(existing)
+            }
+            if isAdopted {
+                MediaPlayerManager.shared.registerPipController(existing)
+            } else {
+                MediaPlayerManager.shared.unregisterPipController(existing)
+            }
+            return
+        }
+
+        if let controller = AVPictureInPictureController(playerLayer: playerLayer) {
+            controller.canStartPictureInPictureAutomaticallyFromInline = isAdopted
+            pipController = controller
+            onPipControllerChange?(controller)
+            if isAdopted {
+                MediaPlayerManager.shared.registerPipController(controller)
+            }
+        }
+    }
+
+    deinit {
+        if let pipController {
+            MediaPlayerManager.shared.unregisterPipController(pipController)
+        }
     }
 }

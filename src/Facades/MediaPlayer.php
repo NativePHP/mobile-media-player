@@ -14,6 +14,8 @@ use Illuminate\Support\Facades\Facade;
  * @method static void setRate(float $rate)
  * @method static array getStatus()
  * @method static bool present(string $source, array $options = [])
+ * @method static bool startPip()
+ * @method static bool stopPip()
  *
  * @see \NativePHP\MediaPlayer\MediaPlayer
  */

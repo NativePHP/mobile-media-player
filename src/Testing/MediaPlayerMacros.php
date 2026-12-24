@@ -50,24 +50,64 @@ class MediaPlayerMacros
 
         /**
          * Assert playback was started — any source, or exactly $source when
-         * given (a file path or URL passed to MediaPlayer::play()).
+         * given (a file path or URL passed to MediaPlayer::play()), and
+         * optionally matching sanitized $expectedHeaders.
+         *
+         * @param  array<string, string>|null  $expectedHeaders
          */
-        FakeBridge::macro('assertPlayed', function (?string $source = null) {
-            if ($source === null) {
+        FakeBridge::macro('assertPlayed', function (?string $source = null, ?array $expectedHeaders = null) {
+            if ($source === null && $expectedHeaders === null) {
                 return $this->assertCalled('MediaPlayer.Play');
             }
 
-            $played = array_map(
-                fn (array $call) => $call['params']['source'] ?? '',
-                $this->callsTo('MediaPlayer.Play')
-            );
+            $calls = $this->callsTo('MediaPlayer.Play');
 
-            Assert::assertContains(
-                $source,
-                $played,
-                "Expected [{$source}] to be played. Played: "
-                    .($played === [] ? '(nothing)' : '['.implode('], [', $played).']')
-            );
+            if ($source !== null) {
+                $played = array_map(
+                    fn (array $call) => $call['params']['source'] ?? '',
+                    $calls
+                );
+
+                $calls = array_values(array_filter(
+                    $calls,
+                    fn (array $call) => ($call['params']['source'] ?? '') === $source
+                ));
+
+                Assert::assertNotEmpty(
+                    $calls,
+                    "Expected [{$source}] to be played. Played: "
+                        .($played === [] ? '(nothing)' : '['.implode('], [', $played).']')
+                );
+            } else {
+                Assert::assertNotEmpty($calls, 'Expected MediaPlayer.Play to be called.');
+            }
+
+            if ($expectedHeaders !== null) {
+                $normalizedExpected = $expectedHeaders;
+                ksort($normalizedExpected);
+
+                $actualHeadersList = array_map(function (array $call) {
+                    $headers = $call['params']['headers'] ?? [];
+
+                    return is_array($headers) ? $headers : [];
+                }, $calls);
+
+                $matched = false;
+                foreach ($actualHeadersList as $actualHeaders) {
+                    $normalizedActual = $actualHeaders;
+                    ksort($normalizedActual);
+                    if ($normalizedActual === $normalizedExpected) {
+                        $matched = true;
+                        break;
+                    }
+                }
+
+                Assert::assertTrue(
+                    $matched,
+                    'Expected headers '.json_encode($normalizedExpected, JSON_UNESCAPED_SLASHES)
+                        .' to be sent. Sent: '.json_encode($actualHeadersList, JSON_UNESCAPED_SLASHES)
+                );
+            }
 
             return $this;
         });
@@ -129,6 +169,80 @@ class MediaPlayerMacros
             );
 
             return $this;
+        });
+
+        /**
+         * Assert a full-screen player was presented — any source, or exactly
+         * $source when given (MediaPlayer::present()), and optionally
+         * matching sanitized $expectedHeaders.
+         *
+         * @param  array<string, string>|null  $expectedHeaders
+         */
+        FakeBridge::macro('assertPresented', function (?string $source = null, ?array $expectedHeaders = null) {
+            if ($source === null && $expectedHeaders === null) {
+                return $this->assertCalled('MediaPlayer.Present');
+            }
+
+            $calls = $this->callsTo('MediaPlayer.Present');
+
+            if ($source !== null) {
+                $presented = array_map(
+                    fn (array $call) => $call['params']['source'] ?? '',
+                    $calls
+                );
+
+                $calls = array_values(array_filter(
+                    $calls,
+                    fn (array $call) => ($call['params']['source'] ?? '') === $source
+                ));
+
+                Assert::assertNotEmpty(
+                    $calls,
+                    "Expected [{$source}] to be presented. Presented: "
+                        .($presented === [] ? '(nothing)' : '['.implode('], [', $presented).']')
+                );
+            } else {
+                Assert::assertNotEmpty($calls, 'Expected MediaPlayer.Present to be called.');
+            }
+
+            if ($expectedHeaders !== null) {
+                $normalizedExpected = $expectedHeaders;
+                ksort($normalizedExpected);
+
+                $actualHeadersList = array_map(function (array $call) {
+                    $headers = $call['params']['headers'] ?? [];
+
+                    return is_array($headers) ? $headers : [];
+                }, $calls);
+
+                $matched = false;
+                foreach ($actualHeadersList as $actualHeaders) {
+                    $normalizedActual = $actualHeaders;
+                    ksort($normalizedActual);
+                    if ($normalizedActual === $normalizedExpected) {
+                        $matched = true;
+                        break;
+                    }
+                }
+
+                Assert::assertTrue(
+                    $matched,
+                    'Expected headers '.json_encode($normalizedExpected, JSON_UNESCAPED_SLASHES)
+                        .' to be sent. Sent: '.json_encode($actualHeadersList, JSON_UNESCAPED_SLASHES)
+                );
+            }
+
+            return $this;
+        });
+
+        /** Assert Picture-in-Picture was started (MediaPlayer::startPip()). */
+        FakeBridge::macro('assertPipStarted', function () {
+            return $this->assertCalled('MediaPlayer.StartPip');
+        });
+
+        /** Assert Picture-in-Picture was stopped (MediaPlayer::stopPip()). */
+        FakeBridge::macro('assertPipStopped', function () {
+            return $this->assertCalled('MediaPlayer.StopPip');
         });
 
         /** Assert nothing was played (no MediaPlayer::play() call). */
