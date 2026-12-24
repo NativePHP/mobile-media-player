@@ -349,11 +349,11 @@ final class MediaPlayerManager: NSObject, AVPictureInPictureControllerDelegate {
             if let controller = retainedPipController,
                controller.isPictureInPictureActive,
                (controller.playerLayer.player === currentPlayer || pipActivePlayer === currentPlayer) {
-                controller.stopPictureInPicture()
+                endPip(controller)
             } else if let controller = registeredPipController,
                       controller.isPictureInPictureActive,
                       controller.playerLayer.player === currentPlayer {
-                controller.stopPictureInPicture()
+                endPip(controller)
             } else if let inlineVC = inlinePipViewController,
                       inlineVC.player === currentPlayer {
                 inlineVC.allowsPictureInPicturePlayback = false
@@ -538,7 +538,7 @@ final class MediaPlayerManager: NSObject, AVPictureInPictureControllerDelegate {
         var stopped = false
         if let controller = retainedPipController ?? registeredPipController,
            controller.isPictureInPictureActive {
-            controller.stopPictureInPicture()
+            endPip(controller)
             stopped = true
         }
         if let controller = inlinePipViewController {
@@ -551,6 +551,23 @@ final class MediaPlayerManager: NSObject, AVPictureInPictureControllerDelegate {
             stopped = true
         }
         return stopped
+    }
+
+    /// AVKit ignores `stopPictureInPicture()` unless the app is active.
+    /// Taking the player off the layer closes the window in any state; the
+    /// DidStop callback puts it back for a surface that is still mounted.
+    func endPip(_ controller: AVPictureInPictureController) {
+        guard UIApplication.shared.applicationState != .active,
+              let pipPlayer = controller.playerLayer.player else {
+            controller.stopPictureInPicture()
+            return
+        }
+        // Without a layer the player would go on as background audio.
+        pipPlayer.pause()
+        if isAdopted(pipPlayer), state == "playing" {
+            state = "paused"
+        }
+        controller.playerLayer.player = nil
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -605,6 +622,8 @@ final class MediaPlayerManager: NSObject, AVPictureInPictureControllerDelegate {
                 if registeredPipController === pictureInPictureController {
                     registeredPipController = nil
                 }
+            } else if pictureInPictureController.playerLayer.player == nil {
+                pictureInPictureController.playerLayer.player = stoppedPlayer
             }
         }
         notifySlotChanged()

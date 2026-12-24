@@ -164,7 +164,7 @@ MediaPlayer::stopPip();
 ```
 
 - `startPip()` enters PiP programmatically on Android `present()` (`'pip' => true`) and on iOS bare `<video-player :controls="false" pip />` surfaces. On iOS `AVPlayerViewController` (`present()` and `controls=true` `<video-player>`), PiP starts via Apple's native PiP button or by swiping home.
-- `stopPip()` stops active PiP: on an iOS inline `<video-player>` it exits PiP back inline; on a presented full-screen player (`MediaPlayer::present()`) on **both** iOS and Android it closes the PiP player and fires `PresentedPlayerClosed` with the viewer's position.
+- `stopPip()` stops active PiP: on an iOS inline `<video-player>` it exits PiP back inline (pausing playback if called while the app is not active in the foreground); on a presented full-screen player (`MediaPlayer::present()`) on **both** iOS and Android it closes the PiP player and fires `PresentedPlayerClosed` with the viewer's position.
 
 ### Inline video in native views
 

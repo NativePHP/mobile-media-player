@@ -323,7 +323,7 @@ private final class MediaPlayerSurfaceModel: ObservableObject {
         if player == nil || key != configuredKey {
             if let old = player {
                 if let controller = pipController, controller.isPictureInPictureActive {
-                    controller.stopPictureInPicture()
+                    MediaPlayerManager.shared.endPip(controller)
                 }
                 MediaPlayerManager.shared.release(player: old)
             }
