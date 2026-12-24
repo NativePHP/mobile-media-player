@@ -15,7 +15,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -51,12 +53,19 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             return
         }
         this.source = source
-        val startMs = (intent.getDoubleExtra(EXTRA_POSITION, 0.0) * 1000).toLong()
+        val position = intent.getDoubleExtra(EXTRA_POSITION, 0.0)
+        val rate = intent.getFloatExtra(EXTRA_RATE, 1.0f).coerceIn(0.25f, 4.0f)
+        val headers = MediaPlayerDataSource.parseHeaders(intent.getStringExtra(EXTRA_HEADERS_JSON))
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
-        val player = ExoPlayer.Builder(this).build().also { this.player = it }
+        val playableUri = MediaPlayerManager.resolveUri(source)
+
+        val player = MediaPlayerDataSource.buildExoPlayer(this, playableUri, headers).also {
+            this.player = it
+        }
+        player.setPlaybackSpeed(rate)
 
         val playerView = PlayerView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -66,7 +75,7 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             this.player = player
         }
 
-        val closeButton = closeButton()
+        val closeButton = createCloseButton()
 
         // The close button belongs to the controls: it appears and fades
         // with them, so it never sits over a playing video on its own.
@@ -78,7 +87,13 @@ class FullscreenPlayerActivity : AppCompatActivity() {
 
         val container = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            addView(playerView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(
+                playerView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
             addView(closeButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START))
         }
 
@@ -93,6 +108,7 @@ class FullscreenPlayerActivity : AppCompatActivity() {
 
         setContentView(container)
 
+        var retriedAsHls = false
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
@@ -102,12 +118,36 @@ class FullscreenPlayerActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                MediaPlayerManager.onElementError(source, error.message ?: "Playback failed")
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    return
+                }
+                if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && !retriedAsHls) {
+                    retriedAsHls = true
+                    val hlsItem = MediaItem.Builder()
+                        .setUri(playableUri)
+                        .setMimeType(MimeTypes.APPLICATION_M3U8)
+                        .build()
+                    if (position.isFinite() && position > 0.0) {
+                        player.setMediaItem(hlsItem, (position * 1000.0).toLong())
+                    } else {
+                        player.setMediaItem(hlsItem)
+                    }
+                    player.prepare()
+                    return
+                }
+                MediaPlayerManager.onPresentedPlayerError(source, error.message ?: "Playback failed")
                 finish()
             }
         })
 
-        player.setMediaItem(MediaItem.fromUri(MediaPlayerManager.resolveUri(source)), startMs.coerceAtLeast(0L))
+        val mediaItem = MediaItem.fromUri(playableUri)
+        if (position.isFinite() && position > 0.0) {
+            player.setMediaItem(mediaItem, (position * 1000.0).toLong())
+        } else {
+            player.setMediaItem(mediaItem)
+        }
         player.prepare()
         player.playWhenReady = true
     }
@@ -124,10 +164,7 @@ class FullscreenPlayerActivity : AppCompatActivity() {
      * the player is really closing (not just rotating or backgrounded).
      */
     override fun onPause() {
-        player?.let {
-            lastDuration = it.duration.coerceAtLeast(0L)
-            lastPosition = if (finished) lastDuration else it.currentPosition
-        }
+        snapshotProgress()
         super.onPause()
         if (isFinishing) {
             reportClosed()
@@ -135,13 +172,22 @@ class FullscreenPlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        snapshotProgress()
         reportClosed()
         player?.release()
         player = null
+        super.onDestroy()
     }
 
-    private fun closeButton(): ImageButton = ImageButton(this).apply {
+    private fun snapshotProgress() {
+        player?.let {
+            val dur = it.duration
+            lastDuration = if (dur != C.TIME_UNSET && dur > 0L) dur else lastDuration
+            lastPosition = if (finished) lastDuration else it.currentPosition.coerceAtLeast(0L)
+        }
+    }
+
+    private fun createCloseButton(): ImageButton = ImageButton(this).apply {
         setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
         setColorFilter(Color.WHITE)
         contentDescription = "Close video"
@@ -182,5 +228,7 @@ class FullscreenPlayerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_POSITION = "position"
+        const val EXTRA_RATE = "rate"
+        const val EXTRA_HEADERS_JSON = "headers_json"
     }
 }

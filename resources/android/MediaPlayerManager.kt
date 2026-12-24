@@ -1,15 +1,16 @@
 package com.nativephp.plugins.media_player
 
-import android.content.Context
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.nativephp.mobile.utils.NativeActionCoordinator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,17 +25,16 @@ import java.lang.ref.WeakReference
  * `MediaPlayer.*` bridge functions and by the `video_player` element
  * renderer. Only one source plays at a time:
  *
- * - Headless playback runs through a plain android.media.MediaPlayer
- *   (no ExoPlayer/Media3 dependency).
+ * - Headless playback runs through a Media3 ExoPlayer built by
+ *   [MediaPlayerDataSource.buildExoPlayer], supporting HLS `.m3u8` and
+ *   custom HTTP headers.
  * - Element playback (a Media3 Player owned by the `video_player`
  *   renderer) is "adopted" via [adoptElementPlayback], so facade calls
- *   (pause / resume / seek / volume / status) drive the on-screen surface
- *   too. Inside a paged container several surfaces coexist; only the one
- *   on the visible page is adopted at a time.
+ *   (pause / resume / seek / volume / rate / status) drive the on-screen
+ *   surface too.
  *
- * Fires "NativePHP\MediaPlayer\Events\PlaybackEnded" / "...\PlaybackError"
- * through NativeActionCoordinator.dispatchEvent — the same event-dispatch
- * mechanism the microphone plugin uses for MicrophoneRecorded.
+ * Fires "NativePHP\MediaPlayer\Events\PlaybackEnded" / "...\PlaybackError" /
+ * "...\PresentedPlayerClosed" through NativeActionCoordinator.dispatchEvent.
  */
 object MediaPlayerManager {
 
@@ -44,7 +44,8 @@ object MediaPlayerManager {
     private const val PRESENTED_PLAYER_CLOSED_EVENT = "NativePHP\\MediaPlayer\\Events\\PresentedPlayerClosed"
     private const val PLAYBACK_ERROR_EVENT = "NativePHP\\MediaPlayer\\Events\\PlaybackError"
 
-    private var headlessPlayer: MediaPlayer? = null
+    private var headlessPlayer: ExoPlayer? = null
+    private var headlessListener: Player.Listener? = null
 
     // Element playback adopted from the video_player renderer. Weak ref —
     // the Compose surface owns the player lifecycle, not us.
@@ -81,52 +82,110 @@ object MediaPlayerManager {
     /**
      * Start (or replace) headless playback of a file path or URL, from
      * [position] seconds in, at [rate] (1.0 = normal speed).
-     * Returns false when the player could not be created / prepared.
+     * Must be invoked on the main looper.
      */
-    fun play(activity: FragmentActivity, sourceToPlay: String, loop: Boolean, volume: Float, rate: Float = 1f, position: Double = 0.0): Boolean {
+    fun play(
+        activity: FragmentActivity,
+        sourceToPlay: String,
+        loop: Boolean,
+        volume: Float,
+        rate: Float = 1f,
+        position: Double = 0.0,
+        headers: Map<String, String> = emptyMap(),
+    ): Boolean {
         release()
 
         activityRef = WeakReference(activity)
 
-        val clamped = volume.coerceIn(0f, 1f)
-        val player = MediaPlayer()
+        val clampedVolume = volume.coerceIn(0f, 1f)
+        val clampedRate = rate.coerceIn(0.25f, 4f)
+        this.rate = clampedRate
 
+        var player: ExoPlayer? = null
         return try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-            )
-            setDataSource(player, activity, sourceToPlay)
-            player.isLooping = loop
-            player.setVolume(clamped, clamped)
-            this.rate = rate.coerceIn(0.25f, 4f)
-            player.setOnPreparedListener {
-                if (position > 0) {
-                    it.seekTo((position * 1000).toInt())
-                }
-                it.start()
-                applyRate(it)
-            }
-            player.setOnCompletionListener { onPlaybackEnded(sourceToPlay) }
-            player.setOnErrorListener { _, what, extra ->
-                onPlaybackError(sourceToPlay, "MediaPlayer error what=$what extra=$extra")
-                true
-            }
-            player.prepareAsync()
+            val playableUri = resolveUri(sourceToPlay)
 
-            headlessPlayer = player
+            player = MediaPlayerDataSource.buildExoPlayer(activity, playableUri, headers)
+            val exo = player
+
+            var retriedAsHls = false
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (headlessPlayer !== exo) return
+                    if (playbackState == Player.STATE_ENDED) {
+                        onPlaybackEnded(sourceToPlay)
+                    }
+                }
+
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (headlessPlayer !== exo) return
+                    if (!playWhenReady && state == "playing") {
+                        state = "paused"
+                    } else if (playWhenReady && state == "paused") {
+                        state = "playing"
+                    }
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (headlessPlayer !== exo) return
+                    if (isPlaying) {
+                        state = "playing"
+                    } else if (!exo.playWhenReady && state == "playing") {
+                        state = "paused"
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (headlessPlayer !== exo) return
+                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                        exo.seekToDefaultPosition()
+                        exo.prepare()
+                        return
+                    }
+                    if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && !retriedAsHls) {
+                        retriedAsHls = true
+                        val hlsItem = MediaItem.Builder()
+                            .setUri(playableUri)
+                            .setMimeType(MimeTypes.APPLICATION_M3U8)
+                            .build()
+                        if (position.isFinite() && position > 0.0) {
+                            exo.setMediaItem(hlsItem, (position * 1000.0).toLong())
+                        } else {
+                            exo.setMediaItem(hlsItem)
+                        }
+                        exo.prepare()
+                        return
+                    }
+                    onPlaybackError(sourceToPlay, error.message ?: "ExoPlayer error ${error.errorCodeName}")
+                }
+            }
+
+            exo.addListener(listener)
+            exo.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            exo.volume = clampedVolume
+            exo.setPlaybackSpeed(clampedRate)
+
+            val mediaItem = MediaItem.fromUri(playableUri)
+            if (position.isFinite() && position > 0.0) {
+                exo.setMediaItem(mediaItem, (position * 1000.0).toLong())
+            } else {
+                exo.setMediaItem(mediaItem)
+            }
+            exo.prepare()
+            exo.playWhenReady = true
+
+            headlessPlayer = exo
+            headlessListener = listener
             source = sourceToPlay
-            state = "playing"
+            state = if (exo.playWhenReady) "playing" else "paused"
             stoppedByFacade = false
             _adoptions.update { it + 1 }
 
-            Log.d(TAG, "🎬 Playing $sourceToPlay (loop=$loop, volume=$clamped, rate=${this.rate}, position=$position)")
+            Log.d(TAG, "🎬 Playing $sourceToPlay (loop=$loop, volume=$clampedVolume, rate=${this.rate}, position=$position)")
             true
         } catch (e: Exception) {
             Log.e(TAG, "❌ Failed to start playback: ${e.message}", e)
-            player.release()
+            runCatching { player?.release() }
             onPlaybackError(sourceToPlay, e.message ?: "Failed to start playback")
             false
         }
@@ -138,7 +197,7 @@ object MediaPlayerManager {
         }
 
         try {
-            elementPlayer?.get()?.pause() ?: headlessPlayer?.pause()
+            activeSharedPlayer()?.pause()
             state = "paused"
         } catch (e: Exception) {
             Log.e(TAG, "❌ pause failed: ${e.message}")
@@ -147,21 +206,15 @@ object MediaPlayerManager {
 
     fun resume() {
         try {
-            val element = elementPlayer?.get()
-            if (element != null) {
-                if (state == "ended") {
-                    element.seekTo(0)
-                }
-                element.play()
-            } else {
-                val player = headlessPlayer ?: return
-                if (state == "ended") {
-                    player.seekTo(0)
-                }
-                player.start()
-                applyRate(player)
+            val player = activeSharedPlayer() ?: return
+            if (state == "ended") {
+                player.seekToDefaultPosition()
             }
-            state = "playing"
+            if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
+            player.play()
+            state = if (player.playWhenReady) "playing" else "paused"
         } catch (e: Exception) {
             Log.e(TAG, "❌ resume failed: ${e.message}")
         }
@@ -174,13 +227,15 @@ object MediaPlayerManager {
     }
 
     fun seek(seconds: Double) {
-        val ms = (seconds * 1000).toInt().coerceAtLeast(0)
+        val ms = (seconds * 1000.0).toLong().coerceAtLeast(0L)
 
         try {
-            elementPlayer?.get()?.seekTo(ms.toLong()) ?: headlessPlayer?.seekTo(ms)
+            val player = activeSharedPlayer() ?: return
             if (state == "ended") {
+                player.pause()
                 state = "paused"
             }
+            player.seekTo(ms)
         } catch (e: Exception) {
             Log.e(TAG, "❌ seek failed: ${e.message}")
         }
@@ -190,12 +245,7 @@ object MediaPlayerManager {
         val clamped = volume.coerceIn(0f, 1f)
 
         try {
-            val element = elementPlayer?.get()
-            if (element != null) {
-                element.volume = clamped
-            } else {
-                headlessPlayer?.setVolume(clamped, clamped)
-            }
+            activeSharedPlayer()?.volume = clamped
         } catch (e: Exception) {
             Log.e(TAG, "❌ setVolume failed: ${e.message}")
         }
@@ -209,28 +259,9 @@ object MediaPlayerManager {
         this.rate = rate.coerceIn(0.25f, 4f)
 
         try {
-            val element = elementPlayer?.get()
-            if (element != null) {
-                element.setPlaybackSpeed(this.rate)
-            } else if (state == "playing") {
-                headlessPlayer?.let { applyRate(it) }
-            }
+            activeSharedPlayer()?.setPlaybackSpeed(this.rate)
         } catch (e: Exception) {
             Log.e(TAG, "❌ setRate failed: ${e.message}")
-        }
-    }
-
-    /**
-     * Setting a speed on a prepared MediaPlayer also starts it, so this is
-     * only called on one that is playing.
-     */
-    private fun applyRate(player: MediaPlayer) {
-        try {
-            if (player.playbackParams.speed != rate) {
-                player.playbackParams = player.playbackParams.setSpeed(rate)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "❌ Could not set the playback speed: ${e.message}")
         }
     }
 
@@ -239,16 +270,11 @@ object MediaPlayerManager {
         var duration = 0.0
 
         try {
-            val element = elementPlayer?.get()
-            if (element != null) {
-                position = element.currentPosition.coerceAtLeast(0L) / 1000.0
-                val known = element.duration
+            val player = activeSharedPlayer()
+            if (player != null) {
+                position = player.currentPosition.coerceAtLeast(0L) / 1000.0
+                val known = player.duration
                 duration = if (known == C.TIME_UNSET) 0.0 else known.coerceAtLeast(0L) / 1000.0
-            } else {
-                headlessPlayer?.let {
-                    position = it.currentPosition / 1000.0
-                    duration = it.duration.coerceAtLeast(0) / 1000.0
-                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "❌ getStatus failed: ${e.message}")
@@ -275,7 +301,7 @@ object MediaPlayerManager {
         player: Player,
         sourceToPlay: String,
         activity: FragmentActivity?,
-        playing: Boolean
+        playing: Boolean,
     ) {
         releaseHeadless()
 
@@ -325,9 +351,27 @@ object MediaPlayerManager {
         _adoptions.update { it + 1 }
     }
 
+    fun onElementPlayWhenReadyChanged(player: Player, playWhenReady: Boolean) {
+        if (!isAdopted(player)) return
+        if (!playWhenReady && state == "playing") {
+            state = "paused"
+        } else if (playWhenReady && state == "paused") {
+            state = "playing"
+        }
+    }
+
+    fun onElementIsPlayingChanged(player: Player, isPlaying: Boolean) {
+        if (!isAdopted(player)) return
+        if (isPlaying) {
+            state = "playing"
+        } else if (!player.playWhenReady && state == "playing") {
+            state = "paused"
+        }
+    }
+
     /**
      * Completion callback for element playback (not fired while looping —
-     * the renderer sets isLooping on the underlying MediaPlayer).
+     * the renderer sets REPEAT_MODE_ONE on ExoPlayer).
      */
     fun onElementCompleted(completedSource: String) {
         state = "ended"
@@ -351,36 +395,44 @@ object MediaPlayerManager {
         }
     }
 
-    private fun setDataSource(player: MediaPlayer, context: Context, source: String) {
-        if (source.startsWith("/")) {
-            player.setDataSource(source)
-        } else {
-            player.setDataSource(context, Uri.parse(source))
-        }
-    }
+    private fun activeSharedPlayer(): Player? = elementPlayer?.get() ?: headlessPlayer
 
     private fun releaseHeadless() {
-        try {
-            headlessPlayer?.stop()
-        } catch (e: Exception) {
-            // Ignore — player may not have started yet
-        }
-        headlessPlayer?.release()
+        val player = headlessPlayer
+        val listener = headlessListener
         headlessPlayer = null
+        headlessListener = null
+
+        if (player != null) {
+            try {
+                if (listener != null) {
+                    player.removeListener(listener)
+                }
+                player.stop()
+            } catch (e: Exception) {
+                // Ignore — player may not have started yet
+            }
+            try {
+                player.release()
+            } catch (e: Exception) {
+                // Ignore
+            }
+        }
     }
 
     private fun release() {
         releaseHeadless()
 
-        // Element playback isn't owned by the manager — pause the surface
-        // and drop the adoption instead of tearing the player down.
+        // Element playback isn't owned by the manager — drop the adoption
+        // first, then pause the surface instead of tearing the player down.
+        val previousElement = elementPlayer?.get()
+        elementPlayer = null
+        source = null
         try {
-            elementPlayer?.get()?.pause()
+            previousElement?.pause()
         } catch (e: Exception) {
             // Ignore
         }
-        elementPlayer = null
-        source = null
         _adoptions.update { it + 1 }
     }
 
@@ -433,10 +485,26 @@ object MediaPlayerManager {
         dispatchEvent(PRESENTED_PLAYER_CLOSED_EVENT, payload)
     }
 
+    /**
+     * The full-screen player from MediaPlayer.Present failed. Dispatch the
+     * error event without mutating the shared player's state.
+     */
+    fun onPresentedPlayerError(errorSource: String, message: String) {
+        val payload = JSONObject().apply {
+            put("source", errorSource)
+            put("message", message)
+        }
+
+        Log.d(TAG, "📤 Dispatching PlaybackError from presented player with source=$errorSource, message=$message")
+        dispatchEvent(PLAYBACK_ERROR_EVENT, payload)
+    }
+
     private fun dispatchEvent(event: String, payload: JSONObject) {
         val activity = activityRef?.get() ?: return
+        if (activity.isFinishing || activity.isDestroyed) return
 
         Handler(Looper.getMainLooper()).post {
+            if (activity.isFinishing || activity.isDestroyed) return@post
             NativeActionCoordinator.dispatchEvent(activity, event, payload.toString())
         }
     }

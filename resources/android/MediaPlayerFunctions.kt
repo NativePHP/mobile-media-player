@@ -20,8 +20,9 @@ object MediaPlayerFunctions {
      *   - source: string - File path or URL to play
      *   - loop: (optional) boolean - Restart playback when the item ends (default: false)
      *   - volume: (optional) float - Playback volume 0.0 - 1.0 (default: 1.0)
-     *   - rate: (optional) float - How fast it plays, 1.0 being normal speed (default: 1.0)
+     *   - rate: (optional) float - How fast it plays, 1.0 being normal speed (default: 1.0, clamped 0.25..4.0)
      *   - position: (optional) float - Seconds in to start from (default: 0)
+     *   - headers: (optional) map<string, string> - Custom HTTP request headers
      * Returns:
      *   - success: boolean - True if playback started
      * Events:
@@ -35,25 +36,23 @@ object MediaPlayerFunctions {
                 return mapOf("success" to false)
             }
 
-            val loop = parameters["loop"] as? Boolean ?: false
+            val loop = MediaPlayerDataSource.parseBool(parameters["loop"], default = false)
             val volume = (parameters["volume"] as? Number)?.toFloat() ?: 1.0f
-            val rate = (parameters["rate"] as? Number)?.toFloat() ?: 1.0f
+            val rate = ((parameters["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.25f, 4.0f)
             val position = (parameters["position"] as? Number)?.toDouble() ?: 0.0
+            val headers = MediaPlayerDataSource.parseHeaders(parameters["headers"])
 
-            var success = false
-            val latch = CountDownLatch(1)
-
-            // MediaPlayer setup must run on the main thread
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    success = MediaPlayerManager.play(activity, source, loop, volume, rate, position)
-                } catch (e: Exception) {
-                    // Silent failure
-                }
-                latch.countDown()
-            }
-
-            latch.await(2, TimeUnit.SECONDS)
+            val success = runOnMainSync(timeoutSeconds = 2) {
+                MediaPlayerManager.play(
+                    activity = activity,
+                    sourceToPlay = source,
+                    loop = loop,
+                    volume = volume,
+                    rate = rate,
+                    position = position,
+                    headers = headers,
+                )
+            } ?: false
 
             return mapOf("success" to success)
         }
@@ -186,25 +185,9 @@ object MediaPlayerFunctions {
             // ExoPlayer only answers on the thread it was created on (the
             // main looper); read from the PHP thread it throws and the
             // status would come back as zeros.
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                return MediaPlayerManager.getStatus()
-            }
-
-            var status: Map<String, Any>? = null
-            val latch = CountDownLatch(1)
-
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    status = MediaPlayerManager.getStatus()
-                } catch (e: Exception) {
-                    // Silent failure — fall through to the off-thread read
-                }
-                latch.countDown()
-            }
-
-            latch.await(1, TimeUnit.SECONDS)
-
-            return status ?: MediaPlayerManager.getStatus()
+            return runOnMainSync(timeoutSeconds = 1) {
+                MediaPlayerManager.getStatus()
+            } ?: MediaPlayerManager.getStatus()
         }
     }
 
@@ -213,6 +196,9 @@ object MediaPlayerFunctions {
      * The user dismisses it natively (back gesture / playback end).
      * Parameters:
      *   - source: string - File path or URL to play
+     *   - position: (optional) float - Seconds in to start from (default: 0)
+     *   - rate: (optional) float - Playback rate (default: 1.0, clamped 0.25..4.0)
+     *   - headers: (optional) map<string, string> - Custom HTTP request headers
      * Returns:
      *   - success: boolean - True if the player activity was launched
      */
@@ -223,16 +209,24 @@ object MediaPlayerFunctions {
                 return mapOf("success" to false)
             }
 
+            val position = (parameters["position"] as? Number)?.toDouble() ?: 0.0
+            val rate = ((parameters["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.25f, 4.0f)
+            val headers = MediaPlayerDataSource.parseHeaders(parameters["headers"])
+            val headersJson = MediaPlayerDataSource.encodeJsonMap(headers)
+
             Handler(Looper.getMainLooper()).post {
                 try {
                     // Don't fight the shared player for audio focus.
                     MediaPlayerManager.stop()
                     MediaPlayerManager.attach(activity)
 
-                    val position = (parameters["position"] as? Number)?.toDouble() ?: 0.0
                     val intent = Intent(activity, FullscreenPlayerActivity::class.java).apply {
                         putExtra(FullscreenPlayerActivity.EXTRA_SOURCE, source)
                         putExtra(FullscreenPlayerActivity.EXTRA_POSITION, position)
+                        putExtra(FullscreenPlayerActivity.EXTRA_RATE, rate)
+                        if (headersJson != null) {
+                            putExtra(FullscreenPlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                        }
                     }
                     activity.startActivity(intent)
                 } catch (e: Exception) {
@@ -242,5 +236,30 @@ object MediaPlayerFunctions {
 
             return mapOf("success" to true)
         }
+    }
+
+    private fun <T> runOnMainSync(timeoutSeconds: Long, block: () -> T): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return try {
+                block()
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        var result: T? = null
+        val latch = CountDownLatch(1)
+
+        Handler(Looper.getMainLooper()).post {
+            try {
+                result = block()
+            } catch (e: Exception) {
+                // Silent failure
+            }
+            latch.countDown()
+        }
+
+        latch.await(timeoutSeconds, TimeUnit.SECONDS)
+        return result
     }
 }

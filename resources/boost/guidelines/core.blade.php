@@ -4,19 +4,26 @@ Media player plugin for NativePHP Mobile: shared audio/video playback, full-scre
 
 ### Shared Player (PHP)
 
-One app-wide player (AVPlayer on iOS, MediaPlayer on Android). `play()` replaces whatever is currently playing.
+One app-wide player (AVPlayer on iOS, Media3 `ExoPlayer` on Android — enabling HLS `.m3u8`, custom HTTP headers, and Android audio focus handling). `play()` replaces whatever is currently playing.
 
 @verbatim
 <code-snippet name="Playing Media" lang="php">
 use NativePHP\MediaPlayer\Facades\MediaPlayer;
 
 // File path or URL; returns false if the source can't start
-MediaPlayer::play(storage_path('app/theme.mp3'), ['loop' => true, 'volume' => 0.5]);
+MediaPlayer::play(storage_path('app/theme.mp3'), [
+    'loop' => true,
+    'volume' => 0.5,
+    'rate' => 1.0,
+    'position' => 0.0,
+    'headers' => ['Referer' => 'https://example.com'],
+]);
 
 MediaPlayer::pause();
 MediaPlayer::resume();
 MediaPlayer::seek(42.5);      // seconds
 MediaPlayer::setVolume(0.8);  // 0.0 - 1.0
+MediaPlayer::setRate(1.5);    // 0.25 - 4.0
 MediaPlayer::stop();          // stop and release
 
 $status = MediaPlayer::getStatus();
@@ -31,7 +38,11 @@ $status = MediaPlayer::getStatus();
 use NativePHP\MediaPlayer\Facades\MediaPlayer;
 
 // AVPlayerViewController (iOS) / full-screen activity (Android); user dismisses natively
-MediaPlayer::present(storage_path('app/videos/intro.mp4'));
+MediaPlayer::present(storage_path('app/videos/intro.mp4'), [
+    'position' => 0.0,
+    'rate' => 1.0,
+    'headers' => ['Referer' => 'https://example.com'],
+]);
 </code-snippet>
 @endverbatim
 
@@ -46,7 +57,7 @@ MediaPlayer::present(storage_path('app/videos/intro.mp4'));
 </code-snippet>
 @endverbatim
 
-Attributes: `src` (path/URL), `controls` (default true), `autoplay` (default false), `loop` (default false), `muted` (default false). Sizing follows layout classes (`w-*`/`h-*`/`aspect-*`) like `Image`.
+Attributes: `src` (path/URL), `controls` (default true), `autoplay` (default false), `loop` (default false), `muted` (default false), `rate` (`0.25`–`4.0`), `headers` (array or JSON object string). Sizing follows layout classes (`w-*`/`h-*`/`aspect-*`) like `Image`.
 
 ### Handling Playback Events
 
@@ -73,5 +84,7 @@ public function handlePlaybackError(string $source, string $message)
 ### Notes
 
 - **iOS:** 16.0+ · **Android:** API 26+ · no runtime permissions required
+- Android headless playback uses Media3 `ExoPlayer` (enabling HLS `.m3u8`, custom HTTP headers, and Android audio focus handling)
+- Header scoping: sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are scoped to the video `src` origin (same scheme/host/port, or same-host `http` -> `https` upgrade on default ports) on Android video requests and remote `poster` requests on both platforms. On iOS video playback, `Cookie` is scoped to the `src` host via `AVURLAssetHTTPCookiesKey`, while other headers (including `Authorization`) use `AVURLAssetHTTPHeaderFieldsKey` and may be forwarded by `AVPlayer` to other hosts, either through a redirect or a multi-host HLS playlist (prefer cookies or signed URLs for cross-host streams on iOS). Non-sensitive headers (`Referer`, `Origin`, `User-Agent`, `X-Custom-*`) are sent to all hosts; avoid secrets in custom header names on multi-host streams. The web target (`<video>`) ignores `headers`.
 - One shared player — `play()` replaces the current source
 - Local paths must be readable by the app (`storage_path()` or bundled assets)

@@ -24,6 +24,7 @@ final class MediaPlayerManager: NSObject {
     private(set) var source: String?
     private(set) var state: String = "idle"
 
+    private var sourceKey: String?
     private var shouldLoop = false
     /// How fast playback goes, 1.0 being normal speed. Kept across `play()`
     /// calls until changed.
@@ -51,8 +52,21 @@ final class MediaPlayerManager: NSObject {
     /// Returns false when the source can't be resolved to a URL or the player
     /// can't be created.
     @discardableResult
-    func play(source: String, loop: Bool, volume: Float, rate: Float = 1, position: Double = 0) -> Bool {
-        guard let player = preparePlayer(source: source, loop: loop, muted: false, autoplay: false) else {
+    func play(
+        source: String,
+        loop: Bool,
+        volume: Float,
+        rate: Float = 1,
+        position: Double = 0,
+        headers: [String: String] = [:]
+    ) -> Bool {
+        guard let player = preparePlayer(
+            source: source,
+            loop: loop,
+            muted: false,
+            autoplay: false,
+            headers: headers
+        ) else {
             return false
         }
 
@@ -66,6 +80,9 @@ final class MediaPlayerManager: NSObject {
 
         activateForPlayback()
         player.play()
+        if self.rate != 1 {
+            player.rate = self.rate
+        }
         state = "playing"
 
         return true
@@ -80,12 +97,12 @@ final class MediaPlayerManager: NSObject {
 
         player.defaultRate = self.rate
 
-        if state == "playing" {
+        if state == "playing" && player.timeControlStatus != .paused {
             player.rate = self.rate
         }
     }
 
-    private static func clamped(_ rate: Float) -> Float {
+    static func clamped(_ rate: Float) -> Float {
         max(0.25, min(4, rate))
     }
 
@@ -94,15 +111,23 @@ final class MediaPlayerManager: NSObject {
     /// renderer adopts the returned player as its surface's player so the PHP
     /// facade keeps controlling on-screen playback.
     ///
-    /// If the shared player already holds this source it is returned as-is
-    /// (so multiple renders of the same element don't restart playback).
-    func preparePlayer(source: String, loop: Bool, muted: Bool, autoplay: Bool) -> AVPlayer? {
-        if let existing = player, self.source == source {
+    /// If the shared player already holds this source (with the same headers)
+    /// it is returned as-is (so multiple renders of the same element don't
+    /// restart playback).
+    func preparePlayer(
+        source: String,
+        loop: Bool,
+        muted: Bool,
+        autoplay: Bool,
+        headers: [String: String] = [:]
+    ) -> AVPlayer? {
+        let key = Self.makeSourceKey(source: source, headers: headers)
+        if let existing = player, self.sourceKey == key {
             existing.isMuted = muted
             return existing
         }
 
-        guard let url = Self.resolveURL(source) else {
+        guard let item = Self.makePlayerItem(source: source, headers: headers) else {
             print("🎬 MediaPlayer: could not resolve source \(source)")
             dispatchError(source: source, message: "Could not resolve source URL")
             return nil
@@ -111,12 +136,12 @@ final class MediaPlayerManager: NSObject {
         teardown()
         configureAudioSession()
 
-        let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.isMuted = muted
 
         self.player = player
         self.source = source
+        self.sourceKey = key
         self.shouldLoop = loop
         self.ownsPlayer = true
         self.stoppedByFacade = false
@@ -139,11 +164,25 @@ final class MediaPlayerManager: NSObject {
     /// container) as the shared playback. Any previous playback is paused
     /// and released; the facade then drives this player until another one
     /// is adopted or `release(player:)` drops it.
-    func adopt(player: AVPlayer, source: String, loop: Bool, autoplay: Bool) {
+    func adopt(
+        player: AVPlayer,
+        source: String,
+        loop: Bool,
+        autoplay: Bool,
+        rate: Float? = nil,
+        headers: [String: String] = [:]
+    ) {
+        let key = Self.makeSourceKey(source: source, headers: headers)
+
         if self.player === player {
+            self.source = source
+            self.sourceKey = key
             shouldLoop = loop
             if autoplay, state != "playing" {
                 player.play()
+                if self.rate != 1 {
+                    player.rate = self.rate
+                }
                 state = "playing"
             }
             return
@@ -154,9 +193,17 @@ final class MediaPlayerManager: NSObject {
 
         self.player = player
         self.source = source
+        self.sourceKey = key
         self.shouldLoop = loop
         self.ownsPlayer = false
         self.stoppedByFacade = false
+
+        if let rate, rate > 0 {
+            self.rate = Self.clamped(rate)
+            player.defaultRate = self.rate
+        } else {
+            self.rate = player.defaultRate
+        }
 
         if let item = player.currentItem {
             observe(item: item)
@@ -164,6 +211,9 @@ final class MediaPlayerManager: NSObject {
 
         if autoplay {
             player.play()
+            if self.rate != 1 {
+                player.rate = self.rate
+            }
             state = "playing"
         } else {
             state = "paused"
@@ -205,7 +255,11 @@ final class MediaPlayerManager: NSObject {
         if state == "ended" {
             player.seek(to: .zero)
         }
+        player.defaultRate = self.rate
         player.play()
+        if self.rate != 1 {
+            player.rate = self.rate
+        }
         state = "playing"
     }
 
@@ -256,6 +310,266 @@ final class MediaPlayerManager: NSObject {
     }
 
     // MARK: - Helpers
+
+    private static let forbiddenHeaderNames: Set<String> = [
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "range",
+        "accept-encoding",
+    ]
+
+    /// True for headers that carry credentials and must stay scoped to the
+    /// source origin.
+    static func isSensitiveHeader(_ name: String) -> Bool {
+        switch name.lowercased() {
+        case "authorization", "cookie", "proxy-authorization":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True when `targetURL` is trusted to receive sensitive headers from
+    /// `sourceURL`: exact same http(s) scheme, host, and effective port, or a
+    /// same-host upgrade from http (port 80) to https (port 443).
+    static func shouldSendSensitiveHeaders(from sourceURL: URL?, to targetURL: URL) -> Bool {
+        guard let sourceURL,
+              let sourceScheme = sourceURL.scheme?.lowercased(),
+              let targetScheme = targetURL.scheme?.lowercased(),
+              (sourceScheme == "http" || sourceScheme == "https"),
+              (targetScheme == "http" || targetScheme == "https"),
+              let sourceHost = sourceURL.host, !sourceHost.isEmpty,
+              let targetHost = targetURL.host, !targetHost.isEmpty else {
+            return false
+        }
+
+        guard sourceHost.caseInsensitiveCompare(targetHost) == .orderedSame else {
+            return false
+        }
+
+        let sourcePort = sourceURL.port ?? (sourceScheme == "https" ? 443 : 80)
+        let targetPort = targetURL.port ?? (targetScheme == "https" ? 443 : 80)
+
+        if sourceScheme == targetScheme && sourcePort == targetPort {
+            return true
+        }
+
+        if sourceScheme == "http" && sourcePort == 80 && targetScheme == "https" && targetPort == 443 {
+            return true
+        }
+
+        return false
+    }
+
+    /// Build an `AVPlayerItem` for `source`, scoping custom HTTP headers on
+    /// `AVURLAsset` for http(s) URLs. `User-Agent` goes through
+    /// `AVURLAssetHTTPUserAgentKey` and `Cookie` is converted into host-only
+    /// `HTTPCookie` entries on `AVURLAssetHTTPCookiesKey` so `AVPlayer` does
+    /// not send cookies to other hosts across redirects or HLS playlists.
+    static func makePlayerItem(
+        source: String,
+        headers: [String: String] = [:]
+    ) -> AVPlayerItem? {
+        guard let url = resolveURL(source) else { return nil }
+
+        let scheme = url.scheme?.lowercased()
+        let sanitized = parseHeaders(headers)
+        guard !url.isFileURL, (scheme == "http" || scheme == "https"), !sanitized.isEmpty else {
+            return AVPlayerItem(asset: AVURLAsset(url: url))
+        }
+
+        var userAgent: String?
+        var cookieParts: [String] = []
+        var remainingHeaders: [String: String] = [:]
+
+        for (key, value) in sanitized {
+            switch key.lowercased() {
+            case "user-agent":
+                let trimmed = trimHTTPWhitespace(value)
+                if !trimmed.isEmpty {
+                    userAgent = trimmed
+                }
+            case "cookie":
+                cookieParts.append(value)
+            default:
+                remainingHeaders[key] = value
+            }
+        }
+
+        var options: [String: Any] = [:]
+
+        if let userAgent {
+            options[AVURLAssetHTTPUserAgentKey] = userAgent
+        }
+
+        if !cookieParts.isEmpty, let host = url.host, !host.isEmpty, !host.hasPrefix(".") {
+            let cookies = parseCookies(
+                cookieParts.joined(separator: "; "),
+                host: host,
+                isSecure: scheme == "https"
+            )
+            if !cookies.isEmpty {
+                options[AVURLAssetHTTPCookiesKey] = cookies
+            }
+        }
+
+        if !remainingHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = remainingHeaders
+        }
+
+        let asset = AVURLAsset(
+            url: url,
+            options: options.isEmpty ? nil : options
+        )
+        return AVPlayerItem(asset: asset)
+    }
+
+    /// Parse HTTP headers passed either as a dictionary (bridge call) or a
+    /// JSON-encoded string (EDGE element prop), dropping invalid RFC 9110
+    /// names, forbidden transport headers, and invalid or non-ASCII values.
+    static func parseHeaders(_ raw: Any?) -> [String: String] {
+        if let dict = raw as? [String: String] {
+            var out: [String: String] = [:]
+            for (rawKey, rawValue) in dict.sorted(by: { $0.key < $1.key }) {
+                guard let (key, value) = sanitizeHeader(name: rawKey, value: rawValue) else {
+                    continue
+                }
+                replaceCaseInsensitive(&out, key: key, value: value)
+            }
+            return out
+        }
+        if let dict = raw as? [String: Any] {
+            var out: [String: String] = [:]
+            for (rawKey, rawValue) in dict.sorted(by: { $0.key < $1.key }) {
+                guard !(rawValue is NSNull),
+                      !(rawValue is [Any]),
+                      !(rawValue is [String: Any]) else {
+                    continue
+                }
+                let stringValue: String
+                if let s = rawValue as? String {
+                    stringValue = s
+                } else {
+                    stringValue = "\(rawValue)"
+                }
+                guard let (key, value) = sanitizeHeader(name: rawKey, value: stringValue) else {
+                    continue
+                }
+                replaceCaseInsensitive(&out, key: key, value: value)
+            }
+            return out
+        }
+        if let json = raw as? String, !json.isEmpty,
+           let data = json.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return parseHeaders(obj)
+        }
+        return [:]
+    }
+
+    private static func replaceCaseInsensitive(_ dict: inout [String: String], key: String, value: String) {
+        if let existing = dict.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }),
+           existing != key {
+            dict.removeValue(forKey: existing)
+        }
+        dict[key] = value
+    }
+
+    private static func sanitizeHeader(name rawName: String, value rawValue: String) -> (String, String)? {
+        let name = trimHTTPWhitespace(rawName)
+        guard isValidHeaderName(name),
+              !forbiddenHeaderNames.contains(name.lowercased()) else {
+            return nil
+        }
+
+        let value = trimHTTPWhitespace(rawValue)
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 { continue }
+            if v < 0x20 || v >= 0x7F {
+                return nil
+            }
+        }
+
+        return (name, value)
+    }
+
+    private static func trimHTTPWhitespace(_ string: String) -> String {
+        var scalars = string.unicodeScalars[...]
+        while let first = scalars.first, first.value == 0x20 || first.value == 0x09 {
+            scalars = scalars.dropFirst()
+        }
+        while let last = scalars.last, last.value == 0x20 || last.value == 0x09 {
+            scalars = scalars.dropLast()
+        }
+        return String(scalars)
+    }
+
+    private static func isValidHeaderName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        for scalar in name.unicodeScalars {
+            let v = scalar.value
+            let isAlphaNum = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+            if isAlphaNum { continue }
+            switch v {
+            case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B,
+                 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:
+                continue
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func parseCookies(_ headerValue: String, host: String, isSecure: Bool) -> [HTTPCookie] {
+        var cookies: [HTTPCookie] = []
+        for pair in headerValue.split(separator: ";") {
+            let trimmedPair = trimHTTPWhitespace(String(pair))
+            guard !trimmedPair.isEmpty,
+                  let eqIndex = trimmedPair.firstIndex(of: "=") else {
+                continue
+            }
+            let name = trimHTTPWhitespace(String(trimmedPair[..<eqIndex]))
+            let value = trimHTTPWhitespace(String(trimmedPair[trimmedPair.index(after: eqIndex)...]))
+            guard !name.isEmpty else { continue }
+
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .domain: host,
+                .path: "/",
+                .name: name,
+                .value: value,
+            ]
+            if isSecure {
+                properties[.secure] = "TRUE"
+            }
+            if let cookie = HTTPCookie(properties: properties) {
+                cookies.append(cookie)
+            }
+        }
+        return cookies
+    }
+
+    static func makeSourceKey(source: String, headers: [String: String]) -> String {
+        if headers.isEmpty {
+            return source
+        }
+        let sortedPairs = headers.sorted { $0.key < $1.key }.map { [$0.key, $0.value] }
+        if let data = try? JSONSerialization.data(withJSONObject: sortedPairs, options: []),
+           let encoded = String(data: data, encoding: .utf8) {
+            return "\(source)\u{0}\(encoded)"
+        }
+        let escaped = sortedPairs.map { pair in
+            let k = pair[0].addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? pair[0]
+            let v = pair[1].addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? pair[1]
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        return "\(source)\u{0}\(escaped)"
+    }
 
     /// Set the playback audio session category before playing (mirrors the
     /// microphone plugin's use of AVAudioSession.sharedInstance()).
@@ -379,6 +693,7 @@ final class MediaPlayerManager: NSObject {
         }
         player = nil
         source = nil
+        sourceKey = nil
         shouldLoop = false
         ownsPlayer = true
     }

@@ -6,9 +6,9 @@ Audio/video playback for NativePHP Mobile: a shared background player driven fro
 
 The plugin provides three ways to play media:
 
-- **Shared player** — `MediaPlayer::play()` plays audio or video sources app-wide (AVPlayer on iOS, MediaPlayer on Android) with pause/resume/seek/volume control from PHP.
+- **Shared player** — `MediaPlayer::play()` plays audio or video sources app-wide (AVPlayer on iOS, Media3 `ExoPlayer` on Android — enabling HLS `.m3u8`, custom HTTP headers, and Android audio focus handling) with pause/resume/seek/volume/rate control from PHP.
 - **Full-screen presentation** — `MediaPlayer::present()` opens the system player UI (AVPlayerViewController on iOS, a full-screen Media3 player on Android); the video keeps its shape in either orientation, and the user closes it with the player's close button or Back. It can start part-way through, and reports where the viewer stopped when it closes, so you can resume next time.
-- **Inline `<video-player>` element** — a video surface for native UI views, rendered as SwiftUI `VideoPlayer` (AVKit) on iOS and a `VideoView` inside Compose on Android.
+- **Inline `<video-player>` element** — a video surface for native UI views, rendered as SwiftUI `VideoPlayer` (AVKit) on iOS and a Media3 `PlayerView` inside Compose on Android.
 - **Inline `<animated-image>` element** — animated GIF / APNG / WebP, rendered through ImageIO on iOS and Coil's animated decoder on Android. Costs no playback session, so a list can hold many at once.
 
 ## Installation
@@ -37,6 +37,9 @@ MediaPlayer::play(storage_path('app/theme.mp3'));
 MediaPlayer::play('https://example.com/stream.mp3', [
     'loop' => true,
     'volume' => 0.5,
+    'rate' => 1.25,
+    'position' => 10.0,
+    'headers' => ['Referer' => 'https://example.com'],
 ]);
 
 // Transport controls
@@ -44,6 +47,7 @@ MediaPlayer::pause();
 MediaPlayer::resume();
 MediaPlayer::seek(42.5);        // seconds
 MediaPlayer::setVolume(0.8);    // 0.0 – 1.0
+MediaPlayer::setRate(1.5);      // 0.25 – 4.0
 MediaPlayer::stop();            // stops and releases the player
 
 // Poll playback state
@@ -53,6 +57,34 @@ $status = MediaPlayer::getStatus();
 
 `play()` and `present()` return `false` when the source can't be started (or when
 running outside the native runtime).
+
+### Custom HTTP headers
+
+Pass `headers` to `play()`, `present()`, or `<video-player>` (as a PHP array or
+JSON object string) to send custom HTTP request headers for protected streams.
+
+Header names are validated as RFC 9110 HTTP tokens, and transport-managed headers
+(`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Range`,
+`Accept-Encoding`) are dropped case-insensitively. Values must be valid ASCII
+(no CR, LF, NUL, other control characters except horizontal tab, DEL, or
+non-ASCII / invalid UTF-8 bytes); leading and trailing spaces and tabs are trimmed.
+
+Credential scoping differs by header type and platform:
+
+- Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are scoped
+  to the video `src` origin (same scheme, host, and port, or a same-host
+  `http` -> `https` upgrade on default ports) on Android video requests and on
+  remote `poster` requests on both platforms.
+- On iOS video playback, `Cookie` is scoped to the `src` host via
+  `AVURLAssetHTTPCookiesKey` and `User-Agent` uses `AVURLAssetHTTPUserAgentKey`,
+  while remaining headers (including `Authorization`) use `AVURLAsset`'s
+  undocumented `AVURLAssetHTTPHeaderFieldsKey` option and may be forwarded by
+  `AVPlayer` to other hosts, either through a redirect or a multi-host HLS
+  playlist (prefer cookies or signed URLs for cross-host streams on iOS).
+- Non-sensitive headers (`Referer`, `Origin`, `User-Agent`, and custom headers
+  such as `X-Custom-*`) are sent to all hosts; avoid putting secrets in custom
+  header names on multi-host streams.
+- The web target (`<video>`) ignores `headers`.
 
 ### Full-screen system player
 
@@ -68,6 +100,8 @@ MediaPlayer::present($url, ['position' => 312.5]);
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `position` | `float` | `0` | Seconds into the video to start at. Negative values start at the beginning. |
+| `rate` | `float` | `1.0` | Playback speed clamped to `0.25`–`4.0`. |
+| `headers` | `array<string, string>` | `[]` | Custom HTTP headers sent when fetching the source (see [Custom HTTP headers](#custom-http-headers)). |
 
 When the player closes, `PresentedPlayerClosed` fires with where the viewer
 stopped, how long the video is, and whether it played to the end. Together
@@ -93,8 +127,7 @@ public function closed(string $source, float $position, float $duration, bool $f
 }
 ```
 
-The event fires once per `present()`: on iOS when the player is dismissed, and
-on Android when the player is closed or the app goes to the background.
+The event fires once per `present()`.
 
 ### Inline video in native views
 
@@ -113,6 +146,8 @@ Attributes:
 | `muted`    | `false` | Start muted |
 | `fit`      | `1`     | How the frame fits the surface: `1` contain, `2` cover, `3` fill. The `object-contain`, `object-cover` and `object-fill` classes set it too |
 | `poster`   | —       | Image (URL or path) shown until the player has a frame to draw, fitted like the video |
+| `rate`     | —       | Optional playback speed clamped to `0.25`–`4.0` |
+| `headers`  | —       | Array (PHP) or JSON object string of custom HTTP request headers (see [Custom HTTP headers](#custom-http-headers)) |
 
 Sizing follows the element's layout props (`width`/`height`/`aspect` classes), like `Image`.
 
@@ -222,8 +257,8 @@ public function handlePlaybackError(string $source, string $message)
 ### `PresentedPlayerClosed`
 
 Fired when the full-screen player opened by `present()` closes, whether the
-viewer dismissed it or the video finished. See [Full-screen system player](#full-screen-system-player)
-for resuming with it.
+viewer dismissed it or the video finished. See
+[Full-screen system player](#full-screen-system-player) for resuming with it.
 
 **Payload:** `string $source`, `float $position`, `float $duration` (seconds; `0`
 when unknown), `bool $finished`
@@ -279,7 +314,8 @@ it('pauses, seeks, and stops', function () {
 ### Helpers
 
 - `withPlaybackStatus(string $state = 'playing', float $position = 0.0, float $duration = 0.0, ?string $source = null)` — script the status `getStatus()` reports. `$state` is one of `idle`, `playing`, `paused`.
-- `assertPlayed(?string $source = null)` — assert playback was started, or exactly `$source` (a path or URL) when given.
+- `assertPlayed(?string $source = null, ?array $expectedHeaders = null)` — assert playback was started, optionally matching `$source` (a path or URL) and sanitized `$expectedHeaders`.
+- `assertPresented(?string $source = null, ?array $expectedHeaders = null)` — assert the full-screen player was presented, optionally matching `$source` and sanitized `$expectedHeaders`.
 - `assertPaused()` — assert playback was paused.
 - `assertStopped()` — assert playback was stopped and the player released.
 - `assertSeeked(?float $to = null)` — assert a seek happened, or to exactly `$to` seconds when given.
@@ -289,8 +325,8 @@ The helpers are available on `Native::fakeBridge()` and chain directly off `Nati
 
 ## Platform Support
 
-- **iOS:** 16.0+ (AVPlayer / AVKit; ImageIO for `animated-image`)
-- **Android:** API 26+ (MediaPlayer / Media3 UI; Coil `AnimatedImageDecoder` on API 28+, `GifDecoder` below; `android.media.MediaPlayer` for headless playback)
+- **iOS:** 16.0+ (AVPlayer / AVKit; ImageIO for `animated-image`).
+- **Android:** API 26+ (Media3 `ExoPlayer` / Media3 `PlayerView`; Coil `AnimatedImageDecoder` on API 28+, `GifDecoder` below). Headless playback uses Media3 `ExoPlayer`, enabling HLS `.m3u8`, custom HTTP headers, and Android audio focus handling.
 
 ## Notes
 

@@ -4,10 +4,11 @@ namespace NativePHP\MediaPlayer\Elements;
 
 use Native\Mobile\Edge\CallbackRegistry;
 use Native\Mobile\Edge\Element;
+use NativePHP\MediaPlayer\MediaPlayer;
 
 /**
  * VideoPlayer — inline video surface. Renders as a SwiftUI `VideoPlayer`
- * (AVKit) on iOS and a `VideoView` inside a Compose `AndroidView` on Android.
+ * (AVKit) on iOS and a Media3 `PlayerView` inside a Compose `AndroidView` on Android.
  *
  * With `controls=false` a bare video surface is rendered (no transport
  * chrome) so developers can overlay their own Element UI and drive playback
@@ -56,6 +57,19 @@ class VideoPlayer extends Element
         }
         if (isset($attrs['poster'])) {
             $this->poster($attrs['poster']);
+        }
+        if (isset($attrs['rate'])) {
+            $this->rate((float) $attrs['rate']);
+        }
+        if (isset($attrs['headers'])) {
+            $headers = $attrs['headers'];
+            if (is_string($headers)) {
+                $decoded = json_decode($headers, true);
+                $headers = is_array($decoded) ? $decoded : [];
+            }
+            if (is_array($headers)) {
+                $this->headers($headers);
+            }
         }
     }
 
@@ -114,6 +128,35 @@ class VideoPlayer extends Element
     public function poster(string $src): static
     {
         $this->videoProps['poster'] = $src;
+
+        return $this;
+    }
+
+    /**
+     * Playback speed clamped to 0.25..4.0.
+     */
+    public function rate(float $rate): static
+    {
+        $this->videoProps['rate'] = max(0.25, min(4.0, $rate));
+
+        return $this;
+    }
+
+    /**
+     * Custom HTTP headers serialized as JSON string for EDGE scalar wire props.
+     *
+     * @param  array<string, scalar|\Stringable>  $headers
+     */
+    public function headers(array $headers): static
+    {
+        $clean = MediaPlayer::sanitizeHeaders($headers);
+        $encoded = $clean === [] ? false : json_encode($clean, JSON_UNESCAPED_SLASHES);
+
+        if ($encoded === false) {
+            unset($this->videoProps['headers']);
+        } else {
+            $this->videoProps['headers'] = $encoded;
+        }
 
         return $this;
     }
