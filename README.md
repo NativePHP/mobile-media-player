@@ -79,8 +79,8 @@ Credential scoping differs by header type and platform:
   `AVURLAssetHTTPCookiesKey` and `User-Agent` uses `AVURLAssetHTTPUserAgentKey`,
   while remaining headers (including `Authorization`) use `AVURLAsset`'s
   undocumented `AVURLAssetHTTPHeaderFieldsKey` option and may be forwarded by
-  `AVPlayer` to secondary hosts referenced inside multi-host HLS playlists
-  (prefer cookies or signed URLs for multi-host HLS on iOS).
+  `AVPlayer` to other hosts, either through a redirect or a multi-host HLS
+  playlist (prefer cookies or signed URLs for cross-host streams on iOS).
 - Non-sensitive headers (`Referer`, `Origin`, `User-Agent`, and custom headers
   such as `X-Custom-*`) are sent to all hosts; avoid putting secrets in custom
   header names on multi-host streams.
